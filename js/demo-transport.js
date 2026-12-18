@@ -33,7 +33,13 @@ function bitmap(pids, base) {
 }
 
 export class DemoTransport {
-  constructor({ log, now = () => Date.now(), latencyMs = [25, 70], random = Math.random, noDataRate = 0.01 } = {}) {
+  /**
+   * fordQuirk: like the real 2020 Ford Freestyle with the engine running — asking ALL modules
+   * "0100" fails (UNABLE TO CONNECT during the protocol search, CAN ERROR afterwards), while
+   * asking each module directly (ATSH7E0 / ATSH7E1) works.
+   */
+  constructor({ log, now = () => Date.now(), latencyMs = [25, 70], random = Math.random, noDataRate = 0.01, fordQuirk = false } = {}) {
+    this.fordQuirk = fordQuirk;
     this.kind = 'demo';
     this.log = log;
     this.now = now;
@@ -47,7 +53,7 @@ export class DemoTransport {
     this._reset();
   }
 
-  _reset() { this.echo = true; this.headers = false; this.spaces = true; this.searched = false; this.inbuf = ''; }
+  _reset() { this.echo = true; this.headers = false; this.spaces = true; this.searched = false; this.inbuf = ''; this.target = '7DF'; }
 
   onData(cb) { this._dataCb = cb; }
   onDisconnect(cb) { this._disconnectCb = cb; }
@@ -78,6 +84,9 @@ export class DemoTransport {
 
   _handle(cmd) {
     if (cmd.startsWith('AT')) return this._at(cmd);
+    if (this.fordQuirk && cmd === '0100' && this.target === '7DF') {
+      return this.searched ? 'CAN ERROR' : 'SEARCHING...\rUNABLE TO CONNECT';
+    }
     let out = this._obd(cmd);
     if (!this.searched) { this.searched = true; out = 'SEARCHING...\r' + out; }
     return out;
@@ -98,7 +107,9 @@ export class DemoTransport {
       case 'ATRV': return `${this._state().battery.toFixed(1)}V`;
       case 'ATI': return 'ELM327 v1.5';
       case 'AT@1': return 'DEMO OBDII to RS232 Interpreter';
-      default: return /^ATST[0-9A-F]{2}$/.test(cmd) ? 'OK' : '?';
+      default:
+        if (/^ATSH7(DF|E[0-7])$/.test(cmd)) { this.target = cmd.slice(4); return 'OK'; }
+        return /^ATST[0-9A-F]{2}$/.test(cmd) ? 'OK' : '?';
     }
   }
 
@@ -108,7 +119,9 @@ export class DemoTransport {
     const mode = cmd.slice(0, 2);
     const pid = cmd.length >= 4 ? parseInt(cmd.slice(2, 4), 16) : null;
     const lines = [];
-    const add = (ecu, payload) => lines.push(...this._frames(ecu, payload));
+    // Directly addressed (ATSH7E0 → only 7E8 answers, 7E1 → only 7E9); 7DF → everyone.
+    const listening = (ecu) => this.target === '7DF' || ecu === '7E' + (parseInt(this.target[2], 16) + 8).toString(16).toUpperCase();
+    const add = (ecu, payload) => { if (listening(ecu)) lines.push(...this._frames(ecu, payload)); };
     if (mode === '01') {
       for (const [ecu, set] of [['7E8', ENGINE_PIDS], ['7E9', TCM_PIDS]]) {
         const data = pid % 0x20 === 0 ? this._supportBitmap(set, pid) : (set.includes(pid) ? this._pidData(pid, ecu) : null);

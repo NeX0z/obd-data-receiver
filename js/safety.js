@@ -28,6 +28,10 @@ const ALLOWED_AT_PATTERNS = Object.freeze([
   /^AT@1$/,          // adapter description
   /^ATAT[012]$/,     // adaptive timing
   /^ATST[0-9A-F]{2}$/, // response timeout
+  // Choose WHICH module receives the next (still read-only) question:
+  // 7DF = all OBD modules, 7E0-7E7 = one OBD module (engine, gearbox, ...).
+  // This only changes the address; the mode checks above still apply.
+  /^ATSH7(DF|E[0-7])$/,
 ]);
 
 export class BlockedCommandError extends Error {

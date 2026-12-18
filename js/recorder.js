@@ -15,8 +15,8 @@ export class Recorder {
    * @param {number[]} o.supportedPids   mode 01 PIDs the car supports (no bitmap PIDs)
    * @param {{add(rows:object[]):void}} o.sink  where sample rows go (IndexedDB writer, or an array in tests)
    */
-  constructor({ elm, supportedPids, sink, log, onRows = () => {}, onStatus = () => {}, sweepIntervalMs = 10000, sweepPerLoop = 3, now = () => Date.now() }) {
-    Object.assign(this, { elm, sink, log, onRows, onStatus, sweepIntervalMs, sweepPerLoop, now });
+  constructor({ elm, supportedPids, ecusByPid = {}, sink, log, onRows = () => {}, onStatus = () => {}, sweepIntervalMs = 10000, sweepPerLoop = 3, now = () => Date.now() }) {
+    Object.assign(this, { elm, sink, log, onRows, onStatus, sweepIntervalMs, sweepPerLoop, now, ecusByPid });
     const supported = new Set(supportedPids);
     this.fast = FAST_PIDS.filter((p) => supported.has(p));
     this.slow = [...supported].filter((p) => !this.fast.includes(p));
@@ -76,7 +76,7 @@ export class Recorder {
         const v = await this.elm.readVoltage();
         rows = [voltageRow(this.now(), v.value, v.raw)];
       } else {
-        const r = await this.elm.query('01' + hex2(pid), { timeout: 3000 });
+        const r = await this.elm.queryAll('01' + hex2(pid), { ecus: this.ecusByPid[pid] || [], timeout: 3000 });
         const t = this.now();
         rows = r.positive.flatMap((m) => rowsFromMessage(t, '01', m));
         if (!rows.length) { this.stats.errors++; return; }

@@ -29,6 +29,8 @@ export class Elm327 {
     this.ready = false;           // true once init() finished
     this.headersOn = false;
     this.protocol = null;         // from parseProtocol()
+    this.header = '7DF';          // current request address (ATSH)
+    this.directOnly = new Set();  // commands that must be sent to each module directly
     this.adapter = { ati: null, at1: null, atz: null };
     this.stats = { commands: 0, timeouts: 0, errors: 0, totalMs: 0 };
     transport.onData((text) => this._onData(text));
@@ -91,12 +93,81 @@ export class Elm327 {
     this.buffer = '';
   }
 
+  /** True once the adapter has found the car's protocol. */
+  get protocolKnown() { return !!this.protocol && this.protocol.number !== 0; }
+
+  /** Direct addressing (ATSH7E0 etc.) is only possible on 11-bit CAN. */
+  get canAddressModules() { return this.protocolKnown && this.protocol.isCan && !this.protocol.is29bit; }
+
   /** Send an OBD request and parse the reply into messages per ECU. */
-  async query(cmd, opts) {
-    const r = await this.send(cmd, opts);
+  async query(cmd, { timeout = 4000 } = {}) {
+    // While the adapter is still searching for the protocol, a reply can take 10+ seconds.
+    const searching = !this.protocolKnown;
+    const r = await this.send(cmd, { timeout: searching ? Math.max(timeout, 25000) : timeout });
     const messages = r.status === 'OK' ? parseObdLines(r.lines, { protocol: this.protocol, headers: this.headersOn }) : [];
     const { positive, negative } = matchResponses(messages, cmd);
+    if (searching && (r.status === 'OK' || r.status === 'NO_DATA')) await this.detectProtocol();
     return { ...r, messages, positive, negative };
+  }
+
+  async detectProtocol() {
+    try {
+      const dpn = await this.send('ATDPN', { timeout: 2000 });
+      const p = parseProtocol(dpn.lines[0]);
+      if (p && p.number !== 0) {
+        this.protocol = p;
+        this.log.info(`Protocol: ${p.name}`);
+      }
+    } catch (e) { this.log.warn(`ATDPN: ${e.message}`); }
+    return this.protocol;
+  }
+
+  /** Which module receives the next request: '7DF' = all, '7E0'..'7E7' = one. */
+  async setHeader(h) {
+    if (this.header === h) return;
+    const r = await this.send('ATSH' + h, { timeout: 2000 });
+    if (r.status !== 'OK') throw new Error(`ATSH${h} failed: ${r.status}`);
+    this.header = h;
+  }
+
+  /**
+   * Ask a question to all modules (7DF). If that fails with a bus error (some cars, e.g.
+   * the Ford Freestyle with the engine running, return CAN ERROR for 0100), ask each module
+   * directly instead (7E0 → answers as 7E8, ...). Commands that needed this are remembered
+   * and go straight to the modules next time.
+   * @param {string[]} ecus  responding IDs to try, e.g. ['7E8','7E9']
+   */
+  async queryAll(cmd, { ecus = [], timeout = 4000 } = {}) {
+    const targets = ecus.map(requestIdFor).filter(Boolean);
+    if (!this.directOnly.has(cmd) || !targets.length || !this.canAddressModules) {
+      let r;
+      try {
+        await this.setHeader('7DF');
+        r = await this.query(cmd, { timeout });
+      } catch (e) {
+        if (e.name === 'BlockedCommandError' || e.name === 'NotConnectedError') throw e;
+        r = { cmd, status: 'TIMEOUT', errors: [e.message], lines: [], messages: [], positive: [], negative: [] };
+      }
+      const failed = !r.positive.length && !['NO_DATA', 'OK'].includes(r.status);
+      if (!failed || !targets.length || !this.canAddressModules) return r;
+      this.log.warn(`${cmd} to all modules failed (${r.status}) — asking each module directly`);
+      this.directOnly.add(cmd);
+    }
+    const positive = [];
+    const negative = [];
+    let last = null;
+    for (const target of targets) {
+      try {
+        await this.setHeader(target);
+        last = await this.query(cmd, { timeout });
+        positive.push(...last.positive);
+        negative.push(...last.negative);
+      } catch (e) {
+        if (e.name === 'BlockedCommandError' || e.name === 'NotConnectedError') throw e;
+        this.log.debug(`${cmd} → ${target}: ${e.message}`);
+      }
+    }
+    return { cmd, status: positive.length ? 'OK' : (last?.status ?? 'TIMEOUT'), errors: last?.errors ?? [], lines: [], messages: [], positive, negative, direct: true };
   }
 
   /** The init sequence. Returns adapter/protocol info. `onStep` is called with progress text. */
@@ -115,15 +186,21 @@ export class Elm327 {
     this.headersOn = !!h?.lines.some((l) => l.includes('OK'));
     if (!this.headersOn) this.log.warn('ATH1 not confirmed — ECU headers may be missing');
     await step('ATSP0');
+    this.header = '7DF'; // ATZ resets the address to "all modules"
+    this.protocol = null;
 
-    // Trigger the automatic protocol search with a first real request (may take ~10 s).
-    onStep('Searching for the car\'s protocol (0100)… this can take 10+ seconds');
+    // Trigger the automatic protocol search with a real request (may take ~10 s).
+    // Some cars fail the search with 0100 (engine running), so other questions are tried too.
     let carAnswered = false;
-    try {
-      const r = await this.query('0100', { timeout: 25000 });
-      carAnswered = r.positive.length > 0;
-      if (!carAnswered) this.log.warn(`0100 answer: ${r.status} ${r.errors.join(',')}`);
-    } catch (e) { this.log.warn(`0100: ${e.message}`); }
+    for (const cmd of ['0100', '0900', '0120', '010C']) {
+      onStep(`Searching for the car's protocol (${cmd})… this can take 10+ seconds`);
+      try {
+        const r = await this.query(cmd, { timeout: 25000 });
+        if (r.positive.length) carAnswered = true;
+        else this.log.warn(`${cmd} during protocol search: ${r.status} ${r.errors.join(',')}`);
+      } catch (e) { this.log.warn(`${cmd}: ${e.message}`); }
+      if (this.protocolKnown) break;
+    }
 
     const dpn = await step('ATDPN');
     this.protocol = parseProtocol(dpn?.lines[0]);
@@ -144,6 +221,15 @@ export class Elm327 {
 
   get avgMs() { return this.stats.commands ? Math.round(this.stats.totalMs / this.stats.commands) : 0; }
 }
+
+/** Response ID → request ID on 11-bit CAN: 7E8 → 7E0, 7E9 → 7E1, ... (null if not an OBD module ID). */
+export function requestIdFor(ecu) {
+  const m = /^7E([89A-F])$/.exec(String(ecu).toUpperCase());
+  return m ? '7E' + (parseInt(m[1], 16) - 8).toString(16).toUpperCase() : null;
+}
+
+/** All possible OBD module response IDs on 11-bit CAN. */
+export const ALL_OBD_ECUS = ['7E8', '7E9', '7EA', '7EB', '7EC', '7ED', '7EE', '7EF'];
 
 export function parseVoltage(text) {
   const m = /([0-9]+(?:\.[0-9]+)?)\s*V/i.exec(text || '');

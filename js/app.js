@@ -4,7 +4,7 @@ import { Logger } from './logger.js';
 import { Elm327 } from './elm327.js';
 import { BleTransport } from './ble-transport.js';
 import { DemoTransport } from './demo-transport.js';
-import { runDiscovery, quickSupportScan, allSupportedPids } from './discovery.js';
+import { runDiscovery, quickSupportScan, allSupportedPids, ecusByPid } from './discovery.js';
 import { Recorder } from './recorder.js';
 import { Store, SampleWriter } from './storage.js';
 import { buildCsv, buildSummary, fileNames } from './export.js';
@@ -12,7 +12,7 @@ import { shareFiles, downloadFiles } from './share.js';
 import { CARS, DEFAULT_CAR } from './cars.js';
 import { pidName, hex2 } from './pids.js';
 
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.1.0';
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -84,7 +84,8 @@ async function connect(kind) {
   setBusy(true);
   setPill('busy', 'Connecting…');
   $('connect-info').textContent = kind === 'demo' ? 'Starting demo car…' : 'Choose your scanner in the list (e.g. IOS-Vlink / Android-Vlink / OBDII)…';
-  const transport = kind === 'demo' ? new DemoTransport({ log }) : new BleTransport(log);
+  // The demo car copies the Ford Freestyle's 0100 quirk so the fallback is exercised too.
+  const transport = kind === 'demo' ? new DemoTransport({ log, fordQuirk: true }) : new BleTransport(log);
   transport.onDisconnect(onTransportDisconnect);
   try {
     await transport.connect();
@@ -258,7 +259,7 @@ async function startRecording() {
     state.sessionId = await state.store.createSession(session);
     state.writer = new SampleWriter(state.store, state.sessionId, { log });
     state.recorder = new Recorder({
-      elm: state.elm, supportedPids: pids, sink: state.writer, log,
+      elm: state.elm, supportedPids: pids, ecusByPid: ecusByPid(disc), sink: state.writer, log,
       onStatus: (s) => { $('record-status').textContent = s; },
     });
     state.recorder.start().catch((e) => log.error(`Recorder stopped: ${e.message}`));
