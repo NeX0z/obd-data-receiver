@@ -19,12 +19,12 @@ const val = (dec, label = '') => dec.values.find((v) => v.label === label)?.valu
 
 // ------------------------------------------------------------ safety
 test('allowlist permits read-only commands', () => {
-  for (const c of ['ATZ', 'ATE0', 'ATL0', 'ATS1', 'ATH1', 'ATSP0', 'ATDPN', 'ATRV', 'ATI', 'AT@1', '0100', '010C', '01A6', '03', '07', '0A', '0902', '090A', 'at z', '01 0c\r']) {
+  for (const c of ['ATZ', 'ATE0', 'ATL0', 'ATS1', 'ATH1', 'ATSP0', 'ATDPN', 'ATRV', 'ATI', 'AT@1', '0100', '010C', '01A6', '03', '07', '0A', '0902', '090A', 'at z', '01 0c\r', 'ATSH7E0', 'ATSH7E7', 'ATSH7DF']) {
     assert.ok(checkCommand(c).allowed, `${c} should be allowed`);
   }
 });
 test('allowlist blocks clear / write / actuator / reset commands', () => {
-  for (const c of ['04', '14', '14FFFFFF', '08', '0800', '2E', '2EF190', '2F', '3101', '3B', '11', '1101', '10', '1003', '27', '05', '06', '02', '0101FF', '01', '09', 'AT@3 HACK', 'ATPP01SV00', 'ATSH7E0', 'ATMA', '', 'hello', '0300']) {
+  for (const c of ['04', '14', '14FFFFFF', '08', '0800', '2E', '2EF190', '2F', '3101', '3B', '11', '1101', '10', '1003', '27', '05', '06', '02', '0101FF', '01', '09', 'AT@3 HACK', 'ATPP01SV00', 'ATSH7E8', 'ATSH712', 'ATSH7E0X', 'ATSHDA10F1', 'ATMA', '', 'hello', '0300']) {
     assert.equal(checkCommand(c).allowed, false, `${c} should be blocked`);
   }
   assert.throws(() => assertAllowed('04'), /BLOCKED/);
@@ -223,6 +223,37 @@ test('demo: recording loop captures fast group, full sweep and voltage; export C
   assert.ok(rpm.min >= 700 && rpm.max >= rpm.avg && rpm.avg >= rpm.min && rpm.unit === 'rpm');
   assert.equal(json.car_profile.name, 'Ford Freestyle');
   assert.ok(Array.isArray(json.log) && json.log.length > 0);
+});
+
+test('Ford quirk: 0100 fails for "all modules" but discovery + recording still work', async () => {
+  const { elm, info, log, t } = await demoElm({ fordQuirk: true });
+  // Protocol search with 0100 fails (UNABLE TO CONNECT) → falls back to 0900, like the real car.
+  assert.equal(info.carAnswered, true);
+  assert.equal(info.protocol.number, 6);
+  const d = await runDiscovery(elm, { log });
+  assert.deepEqual(Object.keys(d.supported['01']).sort(), ['7E8', '7E9']);
+  assert.ok(d.supported['01']['7E8'].includes(0xA6));
+  assert.ok(d.direct_addressing.includes('0100'));
+  assert.equal(d.vin, 'DEMOVIN0000000001');
+  assert.ok(d.snapshot.filter((r) => r.mode === '01' && r.value !== '').length > 30, 'snapshot has decoded values');
+  assert.deepEqual(d.dtcs.stored['7E8'], ['P2463']);
+  // Recording after the fallback: normal PIDs still go to all modules (no extra ATSH per read).
+  const rows = [];
+  const { ecusByPid } = await import('../js/discovery.js');
+  const rec = new Recorder({ elm, supportedPids: allSupportedPids(d), ecusByPid: ecusByPid(d), sink: { add: (r) => rows.push(...r) }, log });
+  rec.start();
+  await new Promise((r) => setTimeout(r, 800));
+  await rec.stop();
+  assert.ok(rows.some((r) => r.pid === '0C' && r.ecu === '7E8'));
+  assert.ok(rows.some((r) => r.pid === '0D' && r.ecu === '7E9'));
+  assert.equal(t.target, '7DF');
+});
+
+test('requestIdFor maps response IDs to request IDs', async () => {
+  const { requestIdFor } = await import('../js/elm327.js');
+  assert.equal(requestIdFor('7E8'), '7E0');
+  assert.equal(requestIdFor('7EF'), '7E7');
+  assert.equal(requestIdFor('486B10'), null);
 });
 
 test('CSV quoting and local ISO time', () => {
