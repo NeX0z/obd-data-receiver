@@ -1,0 +1,449 @@
+// app.js — wires the screen (buttons, tables) to the modules. No OBD logic lives here.
+
+import { Logger } from './logger.js';
+import { Elm327 } from './elm327.js';
+import { BleTransport } from './ble-transport.js';
+import { DemoTransport } from './demo-transport.js';
+import { runDiscovery, quickSupportScan, allSupportedPids } from './discovery.js';
+import { Recorder } from './recorder.js';
+import { Store, SampleWriter } from './storage.js';
+import { buildCsv, buildSummary, fileNames } from './export.js';
+import { shareFiles, downloadFiles } from './share.js';
+import { CARS, DEFAULT_CAR } from './cars.js';
+import { pidName, hex2 } from './pids.js';
+
+export const APP_VERSION = '1.0.0';
+
+const $ = (id) => document.getElementById(id);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+const log = new Logger();
+const state = {
+  store: null,
+  transport: null,
+  elm: null,
+  connection: null,
+  discovery: null,
+  recorder: null,
+  writer: null,
+  sessionId: null,
+  wakeLock: null,
+  uiTimer: null,
+  busy: false,
+  prepared: null, // { sessionId, files } ready-to-share export
+};
+
+// ---------------------------------------------------------------- UI helpers
+function setPill(kind, text) {
+  const p = $('status-pill');
+  p.className = `pill pill-${kind}`;
+  p.textContent = text;
+}
+
+function refreshButtons() {
+  const connected = !!state.elm?.ready && state.transport?.connected;
+  const recording = !!state.recorder?.running;
+  $('btn-connect').disabled = state.busy || recording;
+  $('btn-demo').disabled = state.busy || recording;
+  $('btn-disconnect').disabled = !state.transport || state.busy || recording;
+  $('btn-discover').disabled = !connected || state.busy || recording;
+  $('btn-start').disabled = !connected || state.busy || recording;
+  $('btn-stop').disabled = !recording;
+  $('btn-delete').disabled = recording;
+  $('car-select').disabled = recording || state.busy;
+}
+
+function setBusy(b) { state.busy = b; refreshButtons(); }
+const car = () => $('car-select').value;
+
+// ---------------------------------------------------------------- log view
+const logEl = $('log');
+let logQueue = [];
+log.onEntry((e) => {
+  logQueue.push(e);
+  if (logQueue.length === 1) requestAnimationFrame(flushLogView);
+});
+function flushLogView() {
+  const frag = document.createDocumentFragment();
+  for (const e of logQueue) {
+    const div = document.createElement('div');
+    div.className = `l-${e.level}`;
+    div.textContent = `${new Date(e.t).toLocaleTimeString()} ${e.level.toUpperCase()} ${e.msg}`;
+    frag.appendChild(div);
+  }
+  logQueue = [];
+  logEl.appendChild(frag);
+  while (logEl.childNodes.length > 400) logEl.removeChild(logEl.firstChild);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+// ---------------------------------------------------------------- connect
+async function connect(kind) {
+  if (state.transport) await disconnect();
+  setBusy(true);
+  setPill('busy', 'Connecting…');
+  $('connect-info').textContent = kind === 'demo' ? 'Starting demo car…' : 'Choose your scanner in the list (e.g. IOS-Vlink / Android-Vlink / OBDII)…';
+  const transport = kind === 'demo' ? new DemoTransport({ log }) : new BleTransport(log);
+  transport.onDisconnect(onTransportDisconnect);
+  try {
+    await transport.connect();
+  } catch (e) {
+    setBusy(false);
+    setPill('off', 'Not connected');
+    $('connect-info').textContent = e.name === 'NotFoundError' ? 'No device chosen.' : `Could not connect: ${e.message}`;
+    log.warn(`Connect failed: ${e.name}: ${e.message}`);
+    return;
+  }
+  state.transport = transport;
+  state.elm = new Elm327(transport, log);
+  state.discovery = null;
+  $('discover-result').innerHTML = '';
+  try {
+    const info = await state.elm.init({ onStep: (t) => { $('connect-info').textContent = t; } });
+    state.connection = {
+      source: kind,
+      protocol: info.protocol,
+      adapter: info.adapter,
+      ble: kind === 'ble' ? { ...transport.info } : null,
+    };
+    renderConnectInfo(info);
+    setPill('on', info.carAnswered ? 'Connected' : 'Adapter only');
+    log.info(`Connected via ${kind}. Protocol: ${info.protocol?.name ?? 'unknown'}. Car answered: ${info.carAnswered}`);
+  } catch (e) {
+    log.error(`Init failed: ${e.message}`);
+    $('connect-info').textContent = `Adapter did not respond properly: ${e.message}`;
+    setPill('busy', 'Adapter error');
+  }
+  setBusy(false);
+}
+
+function renderConnectInfo(info) {
+  const t = state.transport;
+  const parts = [];
+  parts.push(`Device: ${t.info.device_name}`);
+  parts.push(`Adapter: ${info.adapter.ati ?? '?'}${info.adapter.at1 ? ` (${info.adapter.at1})` : ''}`);
+  if (info.adapter.voltage != null) parts.push(`Battery: ${info.adapter.voltage} V`);
+  parts.push(`Protocol: ${info.protocol ? `${info.protocol.name}${info.protocol.auto ? ' (auto)' : ''}` : 'not detected'}`);
+  if (t.kind === 'ble') parts.push(`BLE: service ${t.info.service}, RX ${t.info.notify_characteristic}, TX ${t.info.write_characteristic}`);
+  if (!info.carAnswered) parts.push('⚠ The car did not answer. Turn the ignition ON (or start the engine) and press Connect again.');
+  $('connect-info').innerHTML = parts.map(esc).join('<br>');
+}
+
+async function disconnect() {
+  const t = state.transport;
+  state.transport = null;
+  if (state.elm) state.elm.ready = false;
+  state.elm = null;
+  try { await t?.disconnect(); } catch { /* ignore */ }
+  setPill('off', 'Not connected');
+  refreshButtons();
+}
+
+function onTransportDisconnect({ manual }) {
+  if (state.elm) state.elm.ready = false;
+  if (manual) return;
+  if (state.recorder?.running) {
+    autoReconnect();
+  } else {
+    setPill('off', 'Disconnected');
+    $('connect-info').textContent = 'Bluetooth connection lost. Press "Connect scanner" again.';
+    state.transport = null;
+    state.elm = null;
+    refreshButtons();
+  }
+}
+
+async function autoReconnect() {
+  for (let i = 1; i <= 15 && state.recorder?.running; i++) {
+    setPill('busy', `Reconnecting ${i}/15…`);
+    await sleep(2000);
+    try {
+      await state.transport.reconnect();
+      await state.elm.init();
+      log.info('Reconnected — recording continues in the same file');
+      setPill('rec', 'Recording');
+      return;
+    } catch (e) {
+      log.warn(`Reconnect ${i} failed: ${e.message}`);
+    }
+  }
+  if (state.recorder?.running) {
+    log.error('Could not reconnect. Stopping the recording (data so far is saved).');
+    await stopRecording();
+    setPill('off', 'Disconnected');
+  }
+}
+
+// ---------------------------------------------------------------- discovery
+async function doDiscovery() {
+  setBusy(true);
+  setPill('busy', 'Scanning…');
+  $('discover-result').innerHTML = '';
+  try {
+    const result = await runDiscovery(state.elm, { log, onProgress: (t) => { $('discover-progress').textContent = t; } });
+    state.discovery = result;
+    const { snapshot, ...discoveryNoSnapshot } = result;
+    const session = {
+      type: 'discovery', car: car(), started_at: result.started_at, ended_at: result.finished_at,
+      connection: state.connection, discovery: discoveryNoSnapshot, row_count: snapshot.length,
+    };
+    const id = await state.store.createSession(session);
+    await state.store.addSamples(id, snapshot);
+    renderDiscovery(result);
+    await refreshSessions(id);
+    log.info(`Discovery saved (session ${id}, ${snapshot.length} rows)`);
+  } catch (e) {
+    log.error(`Discovery failed: ${e.message}`);
+    $('discover-progress').textContent = `Discovery failed: ${e.message}`;
+  }
+  setPill('on', 'Connected');
+  setBusy(false);
+}
+
+function renderDiscovery(r) {
+  const h = [];
+  h.push('<dl class="kv">');
+  h.push(`<dt>Protocol</dt><dd>${esc(r.protocol?.name ?? 'unknown')}</dd>`);
+  h.push(`<dt>VIN</dt><dd class="code">${esc(r.vin ?? 'not reported')}</dd>`);
+  for (const [ecu, name] of Object.entries(r.ecu_names)) h.push(`<dt>ECU ${esc(ecu)}</dt><dd>${esc(name)}</dd>`);
+  h.push('</dl>');
+
+  h.push('<h3>Supported PIDs</h3>');
+  for (const [ecu, pids] of Object.entries(r.supported['01'])) {
+    const list = pids.filter((p) => p % 0x20 !== 0);
+    h.push(`<details><summary>ECU ${esc(ecu)}: ${list.length} PIDs</summary><ul>${list.map((p) => `<li><span class="code">${hex2(p)}</span> ${esc(pidName('01', p))}</li>`).join('')}</ul></details>`);
+  }
+
+  h.push('<h3>Readiness</h3>');
+  const rd = Object.entries(r.readiness);
+  if (!rd.length) h.push('<p class="muted">Not reported.</p>');
+  for (const [ecu, x] of rd) {
+    if (!x) continue;
+    h.push(`<p><b>${esc(ecu)}:</b> ${esc(x.plain_english)}</p><ul>${x.monitors.map((m) => `<li>${esc(m.name)}: <span class="${m.status.startsWith('NOT') ? 'warn' : 'ok'}">${esc(m.status)}</span></li>`).join('')}</ul>`);
+  }
+
+  h.push('<h3>Fault codes (read only)</h3>');
+  for (const key of ['stored', 'pending', 'permanent']) {
+    const entries = Object.entries(r.dtcs[key]);
+    const codes = entries.flatMap(([ecu, list]) => list.map((c) => `${c} (${ecu})`));
+    const status = r.dtc_read_status?.[key];
+    h.push(`<p><b>${key[0].toUpperCase() + key.slice(1)}:</b> ${codes.length ? `<span class="warn code">${esc(codes.join(', '))}</span>` : (status && status !== 'OK' ? `<span class="muted">${esc(status)}</span>` : 'none')}</p>`);
+  }
+  if (r.problems.length) h.push(`<h3>Notes</h3><ul>${r.problems.map((p) => `<li class="warn">${esc(p)}</li>`).join('')}</ul>`);
+  $('discover-result').innerHTML = h.join('');
+}
+
+// ---------------------------------------------------------------- recording
+async function startRecording() {
+  setBusy(true);
+  try {
+    let disc = state.discovery;
+    if (!disc) {
+      $('record-status').textContent = 'No discovery yet — checking which PIDs the car supports…';
+      disc = await quickSupportScan(state.elm, { log });
+    }
+    const pids = allSupportedPids(disc);
+    if (!pids.length) {
+      $('record-status').textContent = 'The car did not report any supported PIDs. Is the ignition ON?';
+      setBusy(false);
+      return;
+    }
+    const { snapshot, ...discoveryNoSnapshot } = disc;
+    const session = {
+      type: 'drive', car: car(), started_at: Date.now(), ended_at: null, row_count: 0,
+      connection: state.connection, discovery: discoveryNoSnapshot,
+      recording_settings: { full_sweep_interval_s: 10, sweep_pids_per_loop: 3 },
+    };
+    state.sessionId = await state.store.createSession(session);
+    state.writer = new SampleWriter(state.store, state.sessionId, { log });
+    state.recorder = new Recorder({
+      elm: state.elm, supportedPids: pids, sink: state.writer, log,
+      onStatus: (s) => { $('record-status').textContent = s; },
+    });
+    state.recorder.start().catch((e) => log.error(`Recorder stopped: ${e.message}`));
+    state.prepared = null;
+    $('record-status').textContent = `Recording ${state.recorder.fast.length} fast PIDs + ${state.recorder.slow.length} others`;
+    await acquireWakeLock();
+    setPill('rec', 'Recording');
+    state.uiTimer = setInterval(updateRecordingUi, 1000);
+    state.metaTimer = setInterval(() => {
+      state.store.updateSession(state.sessionId, { row_count: state.writer.written, last_sample_at: Date.now() }).catch(() => {});
+    }, 10000);
+    log.info(`Recording started (session ${state.sessionId})`);
+  } catch (e) {
+    log.error(`Could not start recording: ${e.message}`);
+  }
+  setBusy(false);
+}
+
+async function stopRecording() {
+  if (!state.recorder) return;
+  setBusy(true);
+  $('record-status').textContent = 'Stopping…';
+  await state.recorder.stop();
+  clearInterval(state.uiTimer);
+  clearInterval(state.metaTimer);
+  await state.writer.close();
+  await state.store.updateSession(state.sessionId, { ended_at: Date.now(), row_count: state.writer.written });
+  updateRecordingUi();
+  log.info(`Recording stopped. ${state.writer.written} rows saved.`);
+  $('record-status').textContent = `Saved ${state.writer.written.toLocaleString()} rows. Go to step 4 to share.`;
+  const id = state.sessionId;
+  state.recorder = null;
+  state.writer = null;
+  await releaseWakeLock();
+  setPill(state.transport?.connected ? 'on' : 'off', state.transport?.connected ? 'Connected' : 'Not connected');
+  await refreshSessions(id);
+  setBusy(false);
+}
+
+function updateRecordingUi() {
+  const r = state.recorder;
+  if (!r) return;
+  const secs = Math.floor((Date.now() - r.stats.startedAt) / 1000);
+  $('stat-time').textContent = `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`;
+  $('stat-rows').textContent = r.stats.rows.toLocaleString();
+  $('stat-hz').textContent = r.stats.loopHz || '–';
+  const rows = [...r.latest.values()].sort((a, b) => a.pid.localeCompare(b.pid) || a.name.localeCompare(b.name));
+  const now = Date.now();
+  $('live-table').tBodies[0].innerHTML = rows.map((x) => {
+    const stale = now - x.t > 15000 ? ' class="muted"' : '';
+    return `<tr${stale}><td>${esc(x.name)} <span class="ecu">${esc(x.ecu)} · ${esc(x.pid)}</span></td><td class="num">${esc(x.value === '' ? x.raw : x.value)}</td><td>${esc(x.unit)}</td></tr>`;
+  }).join('');
+}
+
+async function acquireWakeLock() {
+  try {
+    if (!('wakeLock' in navigator)) { log.warn('Screen Wake Lock not supported — keep the screen on manually.'); return; }
+    state.wakeLock = await navigator.wakeLock.request('screen');
+    state.wakeLock.addEventListener('release', () => log.debug('Wake lock released'));
+    log.info('Screen will stay on while recording');
+  } catch (e) {
+    log.warn(`Wake lock failed: ${e.message}`);
+  }
+}
+async function releaseWakeLock() {
+  try { await state.wakeLock?.release(); } catch { /* ignore */ }
+  state.wakeLock = null;
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') state.writer?.flush();
+  if (document.visibilityState === 'visible' && state.recorder?.running) acquireWakeLock();
+});
+window.addEventListener('pagehide', () => state.writer?.flush());
+
+// ---------------------------------------------------------------- export
+async function refreshSessions(selectId) {
+  const sessions = await state.store.listSessions();
+  const sel = $('session-select');
+  sel.innerHTML = sessions.length ? '' : '<option value="">No saved recordings yet</option>';
+  for (const s of sessions) {
+    const opt = document.createElement('option');
+    opt.value = s.id;
+    const when = new Date(s.started_at).toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+    const unfinished = s.type === 'drive' && !s.ended_at && s.id !== state.sessionId ? ' (not stopped cleanly)' : '';
+    opt.textContent = `${s.type === 'drive' ? 'Drive' : 'Discovery'} · ${CARS[s.car]?.label ?? s.car} · ${when} · ${(s.row_count ?? 0).toLocaleString()} rows${unfinished}`;
+    sel.appendChild(opt);
+  }
+  if (selectId) sel.value = String(selectId);
+  $('btn-share').disabled = !sessions.length;
+  $('btn-download').disabled = !sessions.length;
+}
+
+async function prepareFiles() {
+  const id = Number($('session-select').value);
+  if (!id) throw new Error('No recording selected');
+  const isLive = state.recorder?.running && id === state.sessionId;
+  if (!isLive && state.prepared?.sessionId === id) return state.prepared.files;
+  if (isLive) await state.writer.flush();
+  const session = await state.store.getSession(id);
+  const samples = await state.store.getSamples(id);
+  samples.sort((a, b) => a.t - b.t || a.id - b.id);
+  const names = fileNames(session);
+  const summary = buildSummary({ session, samples, log: log.toArray(), appVersion: APP_VERSION });
+  const files = [
+    { name: names.csv, text: buildCsv(samples, session.started_at), mime: 'text/csv' },
+    { name: names.json, text: JSON.stringify(summary, null, 2), mime: 'application/json' },
+  ];
+  state.prepared = { sessionId: id, files };
+  $('export-info').textContent = `${names.csv} (${samples.length.toLocaleString()} rows) + ${names.json}`;
+  return files;
+}
+
+async function doShare() {
+  try {
+    const files = await prepareFiles();
+    const r = await shareFiles(files, 'OBD recording');
+    const msg = {
+      shared: 'Shared.',
+      'shared-as-txt': 'Shared. (Android does not allow .json files, so the summary was sent as .json.txt — same content.)',
+      cancelled: 'Share cancelled.',
+      'needs-tap': 'Files are ready — tap "Share files" again.',
+      downloaded: 'Sharing is not available here, so the files were downloaded instead (check your Downloads folder).',
+    }[r];
+    $('export-info').textContent = msg;
+  } catch (e) {
+    log.error(`Share failed: ${e.message}`);
+    $('export-info').textContent = `Share failed: ${e.message}. Try "Download".`;
+  }
+}
+
+async function doDownload() {
+  try {
+    downloadFiles(await prepareFiles());
+    $('export-info').textContent = 'Downloading 2 files — check your Downloads folder.';
+  } catch (e) {
+    $('export-info').textContent = `Download failed: ${e.message}`;
+  }
+}
+
+async function doDelete() {
+  if (state.recorder?.running) return;
+  const sessions = await state.store.listSessions();
+  if (!sessions.length) { $('export-info').textContent = 'Nothing to delete.'; return; }
+  const ok = confirm(`Delete ALL ${sessions.length} saved recording(s) from this phone?\n\nThis cannot be undone. Share or download anything you want to keep first.`);
+  if (!ok) return;
+  await state.store.deleteAll();
+  state.prepared = null;
+  await refreshSessions();
+  $('export-info').textContent = 'All saved recordings deleted.';
+  log.info('Saved recordings deleted by user');
+}
+
+// ---------------------------------------------------------------- start-up
+async function main() {
+  $('app-version').textContent = `v${APP_VERSION}`;
+  const savedCar = localStorage.getItem('car');
+  $('car-select').value = CARS[savedCar] ? savedCar : DEFAULT_CAR;
+  $('car-select').addEventListener('change', () => localStorage.setItem('car', car()));
+
+  if (!BleTransport.isSupported()) {
+    $('ble-warning').hidden = false;
+    $('ble-warning').textContent = 'Web Bluetooth is not available in this browser. Use Chrome on Android and open the https:// link. (Demo car still works.)';
+  }
+
+  $('btn-connect').addEventListener('click', () => connect('ble'));
+  $('btn-demo').addEventListener('click', () => connect('demo'));
+  $('btn-disconnect').addEventListener('click', disconnect);
+  $('btn-discover').addEventListener('click', doDiscovery);
+  $('btn-start').addEventListener('click', startRecording);
+  $('btn-stop').addEventListener('click', stopRecording);
+  $('btn-share').addEventListener('click', doShare);
+  $('btn-download').addEventListener('click', doDownload);
+  $('btn-delete').addEventListener('click', doDelete);
+  $('session-select').addEventListener('change', () => { state.prepared = null; $('export-info').textContent = ''; });
+
+  try {
+    state.store = await new Store().open();
+    await refreshSessions();
+  } catch (e) {
+    log.error(`Storage unavailable: ${e.message}`);
+    $('export-info').textContent = 'Saving is not available in this browser mode (private/incognito?).';
+  }
+  refreshButtons();
+  log.info(`OBD Data Receiver v${APP_VERSION} ready`);
+}
+
+main();

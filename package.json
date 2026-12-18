@@ -1,0 +1,10 @@
+{
+  "name": "obd-receiver",
+  "version": "1.0.0",
+  "private": true,
+  "description": "OBD Data Receiver - Web Bluetooth ELM327 logger (no build step). package.json only exists so Node can run the tests.",
+  "type": "module",
+  "scripts": {
+    "test": "node tests/run-tests.js"
+  }
+}

@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1115">
+  <title>OBD Data Receiver</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1>OBD Data Receiver</h1>
+    <span id="status-pill" class="pill pill-off">Not connected</span>
+  </header>
+
+  <main>
+    <!-- 1. Connect -->
+    <section class="card">
+      <h2>1 · Connect</h2>
+      <label class="field">
+        <span>Car</span>
+        <select id="car-select">
+          <option value="freestyle">Ford Freestyle</option>
+          <option value="quanto">Mahindra Quanto</option>
+          <option value="other">Other</option>
+        </select>
+      </label>
+      <div class="btn-row">
+        <button id="btn-connect" class="btn btn-primary">Connect scanner</button>
+        <button id="btn-demo" class="btn">Demo car</button>
+      </div>
+      <button id="btn-disconnect" class="btn btn-ghost" disabled>Disconnect</button>
+      <p id="connect-info" class="muted small"></p>
+      <p id="ble-warning" class="warn small" hidden></p>
+    </section>
+
+    <!-- 2. Discovery -->
+    <section class="card">
+      <h2>2 · Discovery scan</h2>
+      <p class="muted small">Engine idling. Finds every PID the car supports, VIN, readiness and fault codes (read only).</p>
+      <button id="btn-discover" class="btn btn-primary" disabled>Run discovery scan</button>
+      <p id="discover-progress" class="small"></p>
+      <div id="discover-result" class="result"></div>
+    </section>
+
+    <!-- 3. Record -->
+    <section class="card">
+      <h2>3 · Record a drive</h2>
+      <div class="btn-row">
+        <button id="btn-start" class="btn btn-record" disabled>● Start</button>
+        <button id="btn-stop" class="btn btn-stop" disabled>■ Stop</button>
+      </div>
+      <div class="stats">
+        <div><span class="stat-label">Time</span><span id="stat-time" class="stat-value">00:00</span></div>
+        <div><span class="stat-label">Samples</span><span id="stat-rows" class="stat-value">0</span></div>
+        <div><span class="stat-label">Loops/s</span><span id="stat-hz" class="stat-value">–</span></div>
+      </div>
+      <p id="record-status" class="muted small"></p>
+      <div class="table-wrap">
+        <table id="live-table">
+          <thead><tr><th>Value</th><th class="num">Latest</th><th>Unit</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 4. Export -->
+    <section class="card">
+      <h2>4 · Export &amp; share</h2>
+      <label class="field">
+        <span>Saved recording</span>
+        <select id="session-select"></select>
+      </label>
+      <div class="btn-row">
+        <button id="btn-share" class="btn btn-primary">Share files</button>
+        <button id="btn-download" class="btn">Download</button>
+      </div>
+      <p id="export-info" class="muted small"></p>
+      <button id="btn-delete" class="btn btn-danger">Delete saved recordings</button>
+    </section>
+
+    <!-- Debug log -->
+    <section class="card">
+      <details>
+        <summary>Debug log</summary>
+        <pre id="log" class="log"></pre>
+      </details>
+    </section>
+
+    <p class="footer muted small">Read-only: this app never clears codes or sends write/actuator commands. <span id="app-version"></span></p>
+  </main>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

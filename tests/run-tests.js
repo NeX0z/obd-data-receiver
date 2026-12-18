@@ -1,0 +1,246 @@
+// Run with:  node tests/run-tests.js
+// Tests the logic that does not need a browser: safety allowlist, parsing, decoding,
+// discovery + recording against the Demo car, and the CSV / JSON export.
+
+import assert from 'node:assert/strict';
+import { checkCommand, assertAllowed } from '../js/safety.js';
+import { cleanResponse, parseObdLines, matchResponses, decodeDtcMessage, decodeMode09Ascii, decodeReadiness, parseProtocol } from '../js/obd-parse.js';
+import { decodePid, decodeBitmap, MODE01 } from '../js/pids.js';
+import { Elm327 } from '../js/elm327.js';
+import { DemoTransport } from '../js/demo-transport.js';
+import { runDiscovery, allSupportedPids } from '../js/discovery.js';
+import { Recorder } from '../js/recorder.js';
+import { buildCsv, buildSummary, fileNames, CSV_COLUMNS, isoLocal } from '../js/export.js';
+import { Logger } from '../js/logger.js';
+
+const tests = [];
+const test = (name, fn) => tests.push({ name, fn });
+const val = (dec, label = '') => dec.values.find((v) => v.label === label)?.value;
+
+// ------------------------------------------------------------ safety
+test('allowlist permits read-only commands', () => {
+  for (const c of ['ATZ', 'ATE0', 'ATL0', 'ATS1', 'ATH1', 'ATSP0', 'ATDPN', 'ATRV', 'ATI', 'AT@1', '0100', '010C', '01A6', '03', '07', '0A', '0902', '090A', 'at z', '01 0c\r']) {
+    assert.ok(checkCommand(c).allowed, `${c} should be allowed`);
+  }
+});
+test('allowlist blocks clear / write / actuator / reset commands', () => {
+  for (const c of ['04', '14', '14FFFFFF', '08', '0800', '2E', '2EF190', '2F', '3101', '3B', '11', '1101', '10', '1003', '27', '05', '06', '02', '0101FF', '01', '09', 'AT@3 HACK', 'ATPP01SV00', 'ATSH7E0', 'ATMA', '', 'hello', '0300']) {
+    assert.equal(checkCommand(c).allowed, false, `${c} should be blocked`);
+  }
+  assert.throws(() => assertAllowed('04'), /BLOCKED/);
+});
+test('Elm327 never writes a blocked command to the adapter', async () => {
+  const writes = [];
+  const fake = { connected: true, onData() {}, write: async (t) => { writes.push(t); } };
+  const elm = new Elm327(fake, new Logger());
+  await assert.rejects(elm.send('04'), /BLOCKED/);
+  await assert.rejects(elm.send('14FFFFFF'), /BLOCKED/);
+  assert.equal(writes.length, 0);
+});
+
+// ------------------------------------------------------------ parsing
+test('cleanResponse handles echo, SEARCHING, NO DATA, ?, STOPPED, BUS INIT, errors', () => {
+  let r = cleanResponse('0100\rSEARCHING...\r7E8 06 41 00 BE 3E B8 11\r\r', '0100');
+  assert.equal(r.status, 'OK'); assert.deepEqual(r.lines, ['7E8 06 41 00 BE 3E B8 11']); assert.ok(r.notes.includes('SEARCHING'));
+  assert.equal(cleanResponse('NO DATA\r\r', '0151').status, 'NO_DATA');
+  assert.equal(cleanResponse('?\r\r', 'ATXX').status, 'UNKNOWN_COMMAND');
+  assert.equal(cleanResponse('STOPPED\r', '010C').status, 'STOPPED');
+  assert.equal(cleanResponse('SEARCHING...\rUNABLE TO CONNECT\r', '0100').status, 'UNABLE_TO_CONNECT');
+  assert.equal(cleanResponse('BUS INIT: ...ERROR\r', '0100').status, 'BUS_INIT_ERROR');
+  r = cleanResponse('BUS INIT: ...OK\r48 6B 10 41 00 BE 1F B8 10 AA\r', '0100');
+  assert.equal(r.status, 'OK'); assert.equal(r.lines.length, 1);
+  assert.equal(cleanResponse('CAN ERROR\r', '0100').status, 'CAN_ERROR');
+  assert.equal(cleanResponse('7E8 06 41 00 BE <DATA ERROR\r', '0100').status, 'DATA_ERROR');
+  assert.equal(cleanResponse('OBDII to RS232 Interpreter\r', 'AT@1').status, 'OK');
+});
+test('parse CAN 11-bit single frames with padding, multiple ECUs', () => {
+  const msgs = parseObdLines(['7E8 04 41 0C 1A F8 55 55 55', '7E9 04 41 0C 1A F0 AA AA AA']);
+  assert.deepEqual(msgs.map((m) => m.ecu), ['7E8', '7E9']);
+  assert.deepEqual(msgs[0].bytes, [0x41, 0x0C, 0x1A, 0xF8]);
+  assert.equal(decodePid('01', 0x0C, msgs[0].bytes.slice(2)).values[0].value, 1726);
+});
+test('parse CAN ISO-TP multi-frame VIN (interleaved with another ECU)', () => {
+  const lines = ['7E8 10 14 49 02 01 31 46 4D', '7E9 03 7F 09 12', '7E8 21 43 55 39 46 38 35 4B', '7E8 22 41 30 30 30 30 31 00'];
+  const msgs = parseObdLines(lines);
+  const { positive, negative } = matchResponses(msgs, '0902');
+  assert.equal(negative.length, 1);
+  assert.equal(decodeMode09Ascii(positive)['7E8'], '1FMCU9F85KA00001');
+});
+test('parse CAN 29-bit and legacy K-line (checksum removed)', () => {
+  const m29 = parseObdLines(['18 DA F1 10 03 41 0D 32 00 00 00 00'], { protocol: parseProtocol('A7') });
+  assert.equal(m29[0].ecu, '18DAF110'); assert.deepEqual(m29[0].bytes, [0x41, 0x0D, 0x32]);
+  const leg = parseObdLines(['48 6B 10 41 0C 1A F8 9C'], { protocol: parseProtocol('A5') });
+  assert.equal(leg[0].ecu, '486B10'); assert.deepEqual(leg[0].bytes, [0x41, 0x0C, 0x1A, 0xF8]); assert.equal(leg[0].can, false);
+});
+test('protocol parsing', () => {
+  assert.deepEqual([parseProtocol('A6').number, parseProtocol('A6').auto, parseProtocol('A6').isCan], [6, true, true]);
+  assert.equal(parseProtocol('5').isCan, false);
+  assert.equal(parseProtocol('A7').is29bit, true);
+});
+test('DTC decoding (CAN with count byte, legacy without)', () => {
+  assert.deepEqual(decodeDtcMessage({ can: true, bytes: [0x43, 0x02, 0x24, 0x63, 0x04, 0x01] }), ['P2463', 'P0401']);
+  assert.deepEqual(decodeDtcMessage({ can: false, bytes: [0x43, 0x01, 0x33, 0x41, 0x23, 0x00, 0x00] }), ['P0133', 'C0123']);
+  assert.deepEqual(decodeDtcMessage({ can: true, bytes: [0x43, 0x01, 0xC1, 0x00] }), ['U0100']);
+  assert.deepEqual(decodeDtcMessage({ can: true, bytes: [0x43, 0x00] }), []);
+});
+test('readiness 0101 decoded in plain English (diesel)', () => {
+  const r = decodeReadiness([0x81, 0x0F, 0xEB, 0x42]);
+  assert.equal(r.mil_on, true); assert.equal(r.dtc_count, 1); assert.match(r.engine_type, /diesel/);
+  assert.equal(r.monitors.find((m) => m.name === 'PM filter (DPF)').status, 'NOT READY (incomplete)');
+  assert.equal(r.monitors.find((m) => m.name === 'Boost pressure').status, 'READY (complete)');
+  assert.match(r.plain_english, /Check-engine light is ON/);
+});
+
+// ------------------------------------------------------------ decoding
+test('standard PID formulas', () => {
+  assert.equal(decodePid('01', 0x05, [0x7B]).values[0].value, 83);
+  assert.equal(decodePid('01', 0x0D, [0x3C]).values[0].value, 60);
+  assert.equal(decodePid('01', 0x10, [0x0A, 0x28]).values[0].value, 26);
+  assert.equal(decodePid('01', 0x5E, [0x00, 0x64]).values[0].value, 5);
+  assert.equal(decodePid('01', 0x04, [0xFF]).values[0].value, 100);
+  assert.equal(decodePid('01', 0xA6, [0x00, 0x06, 0xF8, 0x4D]).values[0].value, 45678.1);
+  assert.equal(decodePid('01', 0x1C, [32]).values[0].value, 'IOBD II');
+});
+test('multi-value PIDs 70, 78, 7A, 7C respect the support bits', () => {
+  const boost = decodePid('01', 0x70, [0x03, 0x10, 0x00, 0x0F, 0x00, 0, 0, 0, 0, 0]);
+  assert.equal(val(boost, 'Commanded boost A'), 128); assert.equal(val(boost, 'Boost sensor A'), 120);
+  assert.equal(val(boost, 'Commanded boost B'), undefined);
+  const egt = decodePid('01', 0x78, [0x01, 0x19, 0x64, 0, 0, 0, 0, 0, 0]);
+  assert.equal(val(egt, 'Sensor 1'), 610); assert.equal(egt.values.length, 1);
+  const dpf = decodePid('01', 0x7A, [0x07, 0x00, 0xC8, 0x27, 0x74, 0x27, 0x74]);
+  assert.equal(val(dpf, 'Delta pressure'), 2); assert.equal(val(dpf, 'Inlet pressure'), 101);
+  const dpfT = decodePid('01', 0x7C, [0x03, 0x19, 0x64, 0x1A, 0x2C, 0, 0, 0, 0]);
+  assert.equal(val(dpfT, 'Bank 1 inlet'), 610); assert.equal(val(dpfT, 'Bank 1 outlet'), 630);
+});
+test('unknown / short data never throws and keeps raw', () => {
+  assert.deepEqual(decodePid('01', 0xDD, [1, 2]).values, []);
+  assert.deepEqual(decodePid('01', 0x0C, [1]).values, []);
+  assert.deepEqual(decodePid('01', 0x86, [1, 2, 3]).values, []);
+  assert.ok(MODE01['86'].name);
+});
+test('bitmap decoding', () => {
+  assert.deepEqual(decodeBitmap([0x80, 0, 0, 0x01], 0), [0x01, 0x20]);
+  assert.deepEqual(decodeBitmap([0x40, 0, 0, 0], 0x20), [0x22]);
+});
+
+// ------------------------------------------------------------ demo car end-to-end
+async function demoElm(opts = {}) {
+  const log = new Logger();
+  const t = new DemoTransport({ log, latencyMs: [0, 2], noDataRate: 0, ...opts });
+  await t.connect();
+  const elm = new Elm327(t, log);
+  const info = await elm.init();
+  return { t, elm, info, log };
+}
+
+test('demo: init detects CAN 11-bit, adapter info and voltage', async () => {
+  const { info, elm } = await demoElm();
+  assert.equal(info.carAnswered, true);
+  assert.equal(info.protocol.number, 6);
+  assert.equal(info.adapter.ati, 'ELM327 V1.5');
+  assert.ok(info.adapter.voltage > 13);
+  assert.equal(elm.headersOn, true);
+});
+
+let sharedDiscovery;
+test('demo: discovery finds both ECUs, VIN, ECU name, readiness, DTCs, snapshot', async () => {
+  const { elm, log } = await demoElm();
+  const d = await runDiscovery(elm, { log });
+  sharedDiscovery = d;
+  assert.deepEqual(d.ecus.sort(), ['7E8', '7E9']);
+  assert.ok(d.supported['01']['7E8'].includes(0xA6), 'support chain reaches the A0 range');
+  assert.ok(d.supported['01']['7E8'].includes(0x7C));
+  assert.deepEqual(d.supported['01']['7E9'].filter((p) => p % 0x20), [0x01, 0x0D, 0x0F]);
+  assert.equal(d.vin, 'DEMOVIN0000000001');
+  assert.equal(d.ecu_names['7E8'], 'ECM-EngineControl');
+  assert.equal(d.readiness['7E8'].mil_on, true);
+  assert.deepEqual(d.dtcs.stored['7E8'], ['P2463']);
+  assert.deepEqual(d.dtcs.pending['7E8'], ['P0401']);
+  assert.deepEqual(d.dtcs.permanent['7E8'], ['P2463']);
+  assert.deepEqual(d.dtcs.stored['7E9'], []);
+  const pids = allSupportedPids(d);
+  for (const p of pids) assert.ok(d.snapshot.some((r) => r.pid === p.toString(16).toUpperCase().padStart(2, '0')), `snapshot has PID ${p.toString(16)}`);
+  assert.ok(d.snapshot.some((r) => r.mode === 'AT' && r.value > 13), 'snapshot has battery voltage');
+  assert.ok(d.snapshot.some((r) => r.ecu === '7E9' && r.pid === '0D'), 'second ECU values captured');
+  assert.equal(d.problems.length, 0, d.problems.join('; '));
+});
+
+test('demo: DPF regeneration pushes DPF temperature above 500 °C', async () => {
+  let clock = 1_000_000;
+  const { elm } = await demoElm({ now: () => clock });
+  const read = async () => {
+    const r = await elm.query('017C');
+    return val(decodePid('01', 0x7C, r.positive[0].bytes.slice(2)), 'Bank 1 inlet');
+  };
+  clock += 20_000; const before = await read();
+  clock += 70_000; const during = await read(); // 90 s in → regen active
+  assert.ok(before < 400, `before regen ${before}`);
+  assert.ok(during > 500, `during regen ${during}`);
+});
+
+test('demo: recording loop captures fast group, full sweep and voltage; export CSV + JSON', async () => {
+  const { elm, log, t } = await demoElm();
+  const rows = [];
+  const pids = allSupportedPids(sharedDiscovery);
+  const rec = new Recorder({ elm, supportedPids: pids, sink: { add: (r) => rows.push(...r) }, log, sweepIntervalMs: 10000 });
+  assert.deepEqual(rec.fast, [0x0D, 0x0C, 0x10, 0x0B, 0x05, 0x5E, 0x70, 0x7A, 0x7C, 0x78, 0x04]);
+  rec.start();
+  await new Promise((r) => setTimeout(r, 2500));
+  await rec.stop();
+  assert.ok(rec.stats.fastLoops >= 5, `loops ${rec.stats.fastLoops}`);
+  const seen = new Set(rows.map((r) => r.pid));
+  for (const p of pids) assert.ok(seen.has(p.toString(16).toUpperCase().padStart(2, '0')), `recorded PID ${p.toString(16)}`);
+  assert.ok(seen.has('RV'));
+  const speedRows = rows.filter((r) => r.pid === '0D');
+  assert.ok(speedRows.length > rows.filter((r) => r.pid === '1C').length * 3, 'fast group is sampled more often');
+
+  // Export
+  const session = {
+    id: 7, type: 'drive', car: 'freestyle', started_at: new Date(2026, 11, 18, 19, 30).getTime(),
+    ended_at: null, connection: { source: 'demo', protocol: elm.protocol, adapter: elm.adapter, ble: t.info }, discovery: sharedDiscovery,
+  };
+  const shifted = rows.map((r) => ({ ...r, t: r.t - rows[0].t + session.started_at }));
+  session.ended_at = shifted[shifted.length - 1].t;
+  const csv = buildCsv(shifted, session.started_at);
+  const lines = csv.trim().split('\r\n');
+  assert.equal(lines[0], CSV_COLUMNS.join(','));
+  assert.equal(lines.length, shifted.length + 1);
+  const first = lines[1].split(',');
+  assert.equal(first.length, 10);
+  assert.equal(first[2], '0.000');
+  assert.ok(lines.some((l) => l.includes(',7E8,01,7C,') && l.includes('Bank 1 inlet')));
+  assert.deepEqual(fileNames(session), { csv: 'freestyle_2026-12-18_1930_drive.csv', json: 'freestyle_2026-12-18_1930_drive_summary.json' });
+  assert.equal(fileNames({ ...session, type: 'discovery', car: 'quanto' }).csv, 'quanto_2026-12-18_1930_discovery.csv');
+
+  const summary = buildSummary({ session, samples: shifted, log: log.toArray(), appVersion: 'test' });
+  const json = JSON.parse(JSON.stringify(summary));
+  assert.equal(json.vehicle.vin, 'DEMOVIN0000000001');
+  assert.equal(json.connection.protocol.number, 6);
+  assert.ok(json.supported_pids['7E8'].mode_01.some((p) => p.pid === '7A' && /DPF/.test(p.name)));
+  assert.deepEqual(json.fault_codes.stored['7E8'], ['P2463']);
+  assert.ok(json.readiness['7E8'].plain_english);
+  const rpm = json.recording_summary.find((s) => s.pid === '0C' && s.ecu_header === '7E8');
+  assert.ok(rpm.min >= 700 && rpm.max >= rpm.avg && rpm.avg >= rpm.min && rpm.unit === 'rpm');
+  assert.equal(json.car_profile.name, 'Ford Freestyle');
+  assert.ok(Array.isArray(json.log) && json.log.length > 0);
+});
+
+test('CSV quoting and local ISO time', () => {
+  const csv = buildCsv([{ t: 0, ecu: '7E8', mode: '01', pid: '03', name: 'Fuel system status: System 1', value: 'Open loop, "cold"', unit: '', raw: '41 03 01 00' }], 0);
+  assert.ok(csv.includes('"Open loop, ""cold"""'));
+  assert.match(isoLocal(Date.now()), /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d$/);
+});
+
+// ------------------------------------------------------------ runner
+let failed = 0;
+for (const t of tests) {
+  try {
+    await t.fn();
+    console.log(`  ✓ ${t.name}`);
+  } catch (e) {
+    failed++;
+    console.log(`  ✗ ${t.name}\n      ${e.message.split('\n').join('\n      ')}`);
+  }
+}
+console.log(`\n${tests.length - failed}/${tests.length} tests passed`);
+process.exit(failed ? 1 : 0);
