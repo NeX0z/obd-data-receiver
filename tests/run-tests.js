@@ -183,7 +183,7 @@ test('demo: recording loop captures fast group, full sweep and voltage; export C
   const rows = [];
   const pids = allSupportedPids(sharedDiscovery);
   const rec = new Recorder({ elm, supportedPids: pids, sink: { add: (r) => rows.push(...r) }, log, sweepIntervalMs: 10000 });
-  assert.deepEqual(rec.fast, [0x0D, 0x0C, 0x10, 0x0B, 0x05, 0x5E, 0x70, 0x7A, 0x7C, 0x78, 0x04]);
+  assert.deepEqual(rec.fast, [0x0D, 0x0C, 0x10, 0x0B, 0x05, 0x5E, 0x70, 0x7A, 0x7C, 0x78, 0x8B, 0x04]);
   rec.start();
   await new Promise((r) => setTimeout(r, 2500));
   await rec.stop();
@@ -254,6 +254,50 @@ test('requestIdFor maps response IDs to request IDs', async () => {
   assert.equal(requestIdFor('7E8'), '7E0');
   assert.equal(requestIdFor('7EF'), '7E7');
   assert.equal(requestIdFor('486B10'), null);
+});
+
+// Real replies captured from the 2020 Ford Freestyle 1.5 TDCi (discovery 2026-12-18 22:46).
+const hexBytes = (s) => s.trim().split(/\s+/).map((h) => parseInt(h, 16));
+const realDecode = (raw) => { const b = hexBytes(raw); return decodePid('01', b[1], b.slice(2)); };
+
+test('real Ford replies: "sensor not fitted" placeholders are blank, real values kept', () => {
+  assert.deepEqual(realDecode('41 5C FF').values, [], 'oil temp FF = not available (not 215 °C)');
+  const egt = realDecode('41 78 0F 05 7C 05 7C 76 E4 76 E4');
+  assert.deepEqual(egt.values.map((v) => [v.label, v.value]), [['Sensor 1', 100.4], ['Sensor 2', 100.4]]);
+  assert.deepEqual(realDecode('41 98 0F 76 E4 76 E4 76 E4 76 E4').values, []);
+  const dpfT = realDecode('41 7C 0F 05 7B 06 3B 7F FF 7F FF');
+  assert.deepEqual(dpfT.values.map((v) => [v.label, v.value]), [['Bank 1 inlet', 100.3], ['Bank 1 outlet', 119.5]]);
+  assert.deepEqual(realDecode('41 73 01 FF FF 00 00').values, []);
+  assert.equal(realDecode('41 05 52').values[0].value, 42);
+  assert.equal(realDecode('41 3C 05 7C').values[0].value, 100.4);
+});
+
+test('real Ford replies: cross-checks between related PIDs', () => {
+  const lph = realDecode('41 5E 00 13').values[0].value;                 // L/h
+  const gps = val(realDecode('41 9D 00 0B 00 0B'), 'Engine fuel rate');  // g/s
+  assert.ok(Math.abs(lph * 0.835 / 3.6 - gps) < 0.02, `fuel rate ${lph} L/h vs ${gps} g/s`);
+  const maf = realDecode('41 10 03 01').values[0].value;
+  assert.ok(Math.abs(maf - val(realDecode('41 66 01 00 F7 00 00'), 'Sensor A')) < 0.1);
+  const rail = val(realDecode('41 6D 07 0A 1C 0A 1B 49 00 00 00 00 00'), 'Rail pressure A');
+  assert.ok(Math.abs(rail - realDecode('41 59 09 C4').values[0].value) < 1500);
+});
+
+test('real Ford replies: PID 8B diesel aftertreatment (DPF regen status)', () => {
+  const d = realDecode('41 8B 7F 00 FF 04 B5 01 C8');
+  assert.equal(val(d, 'DPF regeneration active (1 = yes)'), 0);
+  assert.equal(val(d, 'NOx adsorber (LNT) regeneration active (1 = yes)'), 0);
+  assert.equal(val(d, 'Normalized trigger for DPF regeneration'), undefined, 'FF = not available');
+  assert.equal(val(d, 'Average time between DPF regenerations'), 1205);
+  assert.equal(val(d, 'Average distance between DPF regenerations'), 456);
+  assert.equal(val(realDecode('41 8B 7F 03 80 04 B5 01 C8'), 'DPF regeneration active (1 = yes)'), 1);
+});
+
+test('demo: PID 8B flags a regeneration while it happens', async () => {
+  let clock = 5_000_000;
+  const { elm } = await demoElm({ now: () => clock });
+  const flag = async () => val(decodePid('01', 0x8B, (await elm.query('018B')).positive[0].bytes.slice(2)), 'DPF regeneration active (1 = yes)');
+  clock += 20_000; assert.equal(await flag(), 0);
+  clock += 70_000; assert.equal(await flag(), 1);
 });
 
 test('CSV quoting and local ISO time', () => {
