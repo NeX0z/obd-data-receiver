@@ -212,7 +212,9 @@ test('demo: recording loop captures fast group, full sweep and voltage; export C
   assert.deepEqual(fileNames(session), { csv: 'freestyle_2026-12-18_1930_drive.csv', json: 'freestyle_2026-12-18_1930_drive_summary.json' });
   assert.equal(fileNames({ ...session, type: 'discovery', car: 'quanto' }).csv, 'quanto_2026-12-18_1930_discovery.csv');
 
-  const summary = buildSummary({ session, samples: shifted, log: log.toArray(), appVersion: 'test' });
+  // Log times moved inside this (back-dated) session, so the per-session log filter keeps them.
+  const inWindow = log.toArray().map((e) => ({ ...e, t: session.started_at + 1000, conn: undefined }));
+  const summary = buildSummary({ session, samples: shifted, log: inWindow, appVersion: 'test' });
   const json = JSON.parse(JSON.stringify(summary));
   assert.equal(json.vehicle.vin, 'DEMOVIN0000000001');
   assert.equal(json.connection.protocol.number, 6);
@@ -223,6 +225,41 @@ test('demo: recording loop captures fast group, full sweep and voltage; export C
   assert.ok(rpm.min >= 700 && rpm.max >= rpm.avg && rpm.avg >= rpm.min && rpm.unit === 'rpm');
   assert.equal(json.car_profile.name, 'Ford Freestyle');
   assert.ok(Array.isArray(json.log) && json.log.length > 0);
+});
+
+test('summary log keeps only this car\'s connection (no lines from another car)', () => {
+  const T = new Date(2026, 11, 20, 17, 0).getTime();
+  const min = 60000;
+  const F = T, Q = T + 10 * min, L = T + 20 * min; // connection tags (time Connect was pressed)
+  const entries = [
+    { t: T - 5000, level: 'info', msg: 'App ready', conn: null },
+    { t: T, level: 'info', msg: 'Connected via ble (Freestyle)', conn: F },
+    { t: T + 2 * min, level: 'info', msg: 'Freestyle recording stopped', conn: F },
+    { t: T + 10 * min, level: 'info', msg: 'Connected via ble (Quanto)', conn: Q },
+    { t: T + 11 * min, level: 'info', msg: 'Quanto recording started', conn: Q },
+    { t: T + 12 * min + 2000, level: 'info', msg: 'Quanto recording stopped', conn: Q },
+    { t: T + 20 * min, level: 'info', msg: 'Connected again later', conn: L },
+  ];
+  const base = { type: 'drive', discovery: null };
+  const quanto = { ...base, id: 11, car: 'quanto', started_at: T + 11 * min, ended_at: T + 12 * min, connection: { connected_at: T + 10 * min } };
+  const msgs = (s) => buildSummary({ session: s, samples: [], log: entries, appVersion: 'test' }).log.map((e) => e.msg);
+  assert.deepEqual(msgs(quanto), ['Connected via ble (Quanto)', 'Quanto recording started', 'Quanto recording stopped']);
+  // An older Freestyle recording shared later must not pick up the Quanto lines.
+  const freestyle = { ...base, id: 9, car: 'freestyle', started_at: T + min, ended_at: T + 2 * min, connection: { connected_at: T } };
+  assert.deepEqual(msgs(freestyle), ['Connected via ble (Freestyle)', 'Freestyle recording stopped']);
+  // A recording still running keeps all of its own connection's lines, not the later connection's.
+  assert.equal(msgs({ ...quanto, ended_at: null }).length, 3);
+  // Fast switch: the next car connects 1 s after the first recording stopped (inside the 5 s margin).
+  const fast = [
+    { t: T, level: 'info', msg: 'A connected', conn: T },
+    { t: T + min + 500, level: 'info', msg: 'A stopped', conn: T },
+    { t: T + min + 1000, level: 'info', msg: 'B connected', conn: T + min + 1000 },
+  ];
+  const a = { ...base, id: 1, car: 'freestyle', started_at: T + 1000, ended_at: T + min, connection: { connected_at: T } };
+  assert.deepEqual(buildSummary({ session: a, samples: [], log: fast, appVersion: 'test' }).log.map((e) => e.msg), ['A connected', 'A stopped']);
+  // Recordings saved before v1.4.1 (no connected_at): from 60 s before start (connect was exactly 60 s before).
+  assert.deepEqual(msgs({ ...quanto, connection: {} }), ['Connected via ble (Quanto)', 'Quanto recording started', 'Quanto recording stopped']);
+  assert.deepEqual(msgs({ ...quanto, started_at: quanto.started_at + 1000, connection: {} }), ['Quanto recording started', 'Quanto recording stopped']);
 });
 
 test('Ford quirk: 0100 fails for "all modules" but discovery + recording still work', async () => {
