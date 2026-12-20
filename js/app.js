@@ -7,13 +7,14 @@ import { DemoTransport } from './demo-transport.js';
 import { runDiscovery, quickSupportScan, allSupportedPids, ecusByPid } from './discovery.js';
 import { Recorder } from './recorder.js';
 import { PidLengths } from './multi-pid.js';
+import { DpfRegenDetector } from './dpf-detect.js';
 import { Store, SampleWriter } from './storage.js';
 import { buildCsv, buildSummary, fileNames } from './export.js';
 import { shareFiles, downloadFiles } from './share.js';
 import { CARS, DEFAULT_CAR } from './cars.js';
 import { pidName, hex2 } from './pids.js';
 
-export const APP_VERSION = '1.3.0';
+export const APP_VERSION = '1.4.0';
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -33,7 +34,39 @@ const state = {
   uiTimer: null,
   busy: false,
   prepared: null, // { sessionId, files } ready-to-share export
+  dpf: null,      // DpfRegenDetector while recording
 };
+
+// ---------- DPF cleaning banner ----------
+const minSince = (t) => Math.max(0, Math.round((Date.now() - t) / 60000));
+
+function onDpfChange(change) {
+  const ev = state.dpf.events[state.dpf.events.length - 1];
+  if (change === 'started') {
+    log.warn('DPF cleaning detected (app estimate from exhaust temperatures). Keep driving so it can finish.');
+    try { navigator.vibrate?.([300, 150, 300]); } catch { /* not supported */ }
+  } else if (change === 'ended') {
+    log.info(`DPF cleaning looks finished after ${Math.round(ev.duration_s / 60)} min (${ev.distance_km} km).`);
+  }
+  updateDpfBanner();
+}
+
+function updateDpfBanner() {
+  const el = $('dpf-banner');
+  const d = state.dpf;
+  const ev = d?.events[d.events.length - 1];
+  if (!ev) { el.hidden = true; return; }
+  el.hidden = false;
+  if (d.active) {
+    el.className = 'dpf-banner';
+    el.innerHTML = `<strong>DPF cleaning in progress · ${minSince(ev.start_t)} min · ${d.currentDistanceKm.toFixed(1)} km</strong>`
+      + 'Keep driving steadily. Ford advises more than 60 km/h in 4th/5th gear (1500–2300 rpm). '
+      + 'Switching the engine off now interrupts the cleaning.';
+  } else {
+    el.className = 'dpf-banner done';
+    el.innerHTML = `<strong>DPF cleaning finished</strong>Lasted about ${Math.round(ev.duration_s / 60)} min over ${ev.distance_km} km.`;
+  }
+}
 
 // ---------------------------------------------------------------- UI helpers
 function setPill(kind, text) {
@@ -259,10 +292,15 @@ async function startRecording() {
     };
     state.sessionId = await state.store.createSession(session);
     state.writer = new SampleWriter(state.store, state.sessionId, { log });
+    state.dpf = new DpfRegenDetector();
+    updateDpfBanner();
     state.recorder = new Recorder({
       elm: state.elm, supportedPids: pids, ecusByPid: ecusByPid(disc), sink: state.writer, log,
       lengths: new PidLengths().learnFromRows(snapshot || []),
       onStatus: (s) => { $('record-status').textContent = s; },
+      onRows: (rows) => {
+        for (const r of rows) { const change = state.dpf.push(r); if (change) onDpfChange(change); }
+      },
     });
     state.recorder.start().catch((e) => log.error(`Recorder stopped: ${e.message}`));
     state.prepared = null;
@@ -298,6 +336,13 @@ async function stopRecording() {
     },
   });
   updateRecordingUi();
+  if (state.dpf?.active) {
+    const ev = state.dpf.current;
+    log.warn(`Recording stopped while a DPF cleaning was still running (${minSince(ev.start_t)} min so far). Switching the engine off now interrupts it.`);
+    const el = $('dpf-banner');
+    el.className = 'dpf-banner';
+    el.innerHTML = `<strong>DPF cleaning was still running</strong>It had run ${minSince(ev.start_t)} min. If you can, keep driving until the cluster message goes off before switching the engine off.`;
+  }
   log.info(`Recording stopped. ${state.writer.written} rows saved.`);
   $('record-status').textContent = `Saved ${state.writer.written.toLocaleString()} rows. Go to step 4 to share.`;
   const id = state.sessionId;
@@ -316,6 +361,7 @@ function updateRecordingUi() {
   $('stat-time').textContent = `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`;
   $('stat-rows').textContent = r.stats.rows.toLocaleString();
   $('stat-hz').textContent = r.stats.loopHz || '–';
+  if (state.dpf?.active) updateDpfBanner();
   const rows = [...r.latest.values()].sort((a, b) => a.pid.localeCompare(b.pid) || a.name.localeCompare(b.name));
   const now = Date.now();
   $('live-table').tBodies[0].innerHTML = rows.map((x) => {

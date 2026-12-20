@@ -214,14 +214,17 @@ export class DemoTransport {
     const ramp = regen ? Math.min(1, (sr - REGEN_START) / 30, (REGEN_START + REGEN_LEN - sr) / 15) : 0;
     const coolant = Math.min(90, 45 + s * 0.4) + noise(0.6);
     const boostKpa = clamp((load - 15) * 1.4, 0, 120);
-    const egt1 = 180 + load * 3 + rpm * 0.03 + ramp * 230 + noise(8);
+    // Like the real Freestyle: during a cleaning, sensor 1 (before the catalyst) warms a little
+    // while sensor 2 (after it) runs ~250 °C hotter, near 600 °C.
+    const egt1 = 180 + load * 3 + rpm * 0.03 + ramp * 60 + noise(8);
+    const egt2 = egt1 - 10 + ramp * 250 + noise(8);
     const dpfIn = 170 + load * 2.5 + ramp * 440 + noise(6);
     const dpfOut = dpfIn - 15 + ramp * 40 + noise(6);
     const soot = regen ? 2.6 - regenProgress * 1.9 : 0.7 + ((s % REGEN_EVERY) / REGEN_EVERY) * 1.9;
     const dpfDelta = soot * (0.4 + rpm / 3000) + noise(0.05);
     const fuel = 0.7 + load * rpm / 9000 + (regen ? 1.0 : 0) + noise(0.1);
     return {
-      s, speed, rpm, load, regen, soot, coolant, boostKpa, egt1, dpfIn, dpfOut, dpfDelta, fuel,
+      s, speed, rpm, load, regen, soot, coolant, boostKpa, egt1, egt2, dpfIn, dpfOut, dpfDelta, fuel,
       maf: rpm / 1000 * (7 + load * 0.3) + noise(0.5),
       map: 99 + boostKpa + noise(1),
       rail: 30000 + load * 1200 + rpm * 10,
@@ -263,7 +266,7 @@ export class DemoTransport {
       case 0x62: return [Math.round(st.load * 0.95 + 125)];
       case 0x63: return b16(215);
       case 0x70: return [0x03, ...b16((st.map + 5) / 0.03125), ...b16(st.map / 0.03125), 0, 0, 0, 0, 0x00];
-      case 0x78: return [0x01, ...b16((st.egt1 + 40) * 10), 0, 0, 0, 0, 0, 0];
+      case 0x78: return [0x03, ...b16((st.egt1 + 40) * 10), ...b16((st.egt2 + 40) * 10), 0, 0, 0, 0];
       case 0x7A: return [0x07, ...b16(st.dpfDelta * 100), ...b16((101 + st.dpfDelta) * 100), ...b16(101 * 100)];
       case 0x7C: return [0x03, ...b16((st.dpfIn + 40) * 10), ...b16((st.dpfOut + 40) * 10), 0, 0, 0, 0];
       case 0x7F: return [0x03, ...b32(523400 + st.s), ...b32(98000 + (st.speed < 1 ? st.s : 0)), ...b32(0)];

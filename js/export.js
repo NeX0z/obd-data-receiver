@@ -2,6 +2,29 @@
 
 import { pidName, hex2 } from './pids.js';
 import { CARS } from './cars.js';
+import { detectRegenEvents } from './dpf-detect.js';
+
+/** DPF cleaning events found in the samples, in a readable form for the summary JSON. */
+export function dpfCleaningSection(samples, t0, tEnd) {
+  const events = detectRegenEvents(samples, tEnd).map((e) => ({
+    started_at: isoLocal(e.start_t),
+    ended_at: isoLocal(e.end_t),
+    start_minute_of_recording: Math.round((e.start_t - t0) / 6000) / 10,
+    duration_min: Math.round(e.duration_s / 6) / 10,
+    distance_km: e.distance_km,
+    avg_speed_kmh: e.avg_speed_kmh,
+    max_egt_sensor2_c: e.max_egt2_c,
+    max_dpf_inlet_c: e.max_dpf_inlet_c,
+    detected_by: e.detected_by,
+    still_running_when_recording_stopped: e.still_active_at_end,
+  }));
+  return {
+    method: 'App estimate (not a value from the car): EGT sensor 2 >= 450 C and >= 100 C hotter than sensor 1 for 20 s, '
+      + 'or the car\'s PID 8B regen flag = 1, or DPF inlet >= 550 C. Ends after 60 s below looser limits.',
+    events_detected: events.length,
+    events,
+  };
+}
 
 export const CSV_COLUMNS = ['timestamp_ms', 'iso_time_local', 'elapsed_s', 'ecu_header', 'mode', 'pid', 'name', 'value', 'unit', 'raw_hex'];
 
@@ -114,6 +137,7 @@ export function buildSummary({ session, samples, log = [], appVersion }) {
     readiness: disc?.readiness ?? {},
     fault_codes: disc ? { ...disc.dtcs, read_status: disc.dtc_read_status } : null,
     discovery_problems: disc?.problems ?? [],
+    dpf_cleaning: dpfCleaningSection(samples, t0, tEnd),
     recording_summary: summarizeSamples(samples),
     recording_settings: session.recording_settings ?? null,
     csv_columns: CSV_COLUMNS,
