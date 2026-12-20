@@ -57,6 +57,29 @@
       </div>
       <p id="record-status" class="muted small"></p>
       <div id="dpf-banner" class="dpf-banner" hidden></div>
+      <div id="coach" class="coach" hidden>
+        <div class="coach-controls">
+          <label class="field coach-field">
+            <span>Driving coach</span>
+            <select id="coach-mode">
+              <option value="off">Off</option>
+              <option value="smooth">Smooth (fuel, DPF, engine care)</option>
+              <option value="fun">Fun (use the power band)</option>
+            </select>
+          </label>
+          <label class="coach-voice"><input type="checkbox" id="coach-voice" checked> Speak tips</label>
+        </div>
+        <div class="coach-live">
+          <div class="coach-gear"><span class="stat-label">Gear</span><span id="coach-gear" class="coach-gear-value">–</span></div>
+          <div class="coach-rpm">
+            <div class="coach-rpm-top"><span id="coach-rpm">– rpm</span><span id="coach-speed">– km/h</span></div>
+            <div class="coach-bar"><div id="coach-bar-fill" class="coach-bar-fill"></div></div>
+            <div id="coach-zone" class="muted small"></div>
+          </div>
+        </div>
+        <div id="coach-tip" class="coach-tip" hidden></div>
+        <p id="coach-note" class="muted small"></p>
+      </div>
       <div class="table-wrap">
         <table id="live-table">
           <thead><tr><th>Value</th><th class="num">Latest</th><th>Unit</th></tr></thead>
