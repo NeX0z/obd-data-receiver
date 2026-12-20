@@ -24,7 +24,7 @@ test('allowlist permits read-only commands', () => {
   }
 });
 test('allowlist blocks clear / write / actuator / reset commands', () => {
-  for (const c of ['04', '14', '14FFFFFF', '08', '0800', '2E', '2EF190', '2F', '3101', '3B', '11', '1101', '10', '1003', '27', '05', '06', '02', '0101FF', '01', '09', 'AT@3 HACK', 'ATPP01SV00', 'ATSH7E8', 'ATSH712', 'ATSH7E0X', 'ATSHDA10F1', 'ATMA', '', 'hello', '0300']) {
+  for (const c of ['04', '14', '14FFFFFF', '08', '0800', '2E', '2EF190', '2F', '3101', '3B', '11', '1101', '10', '1003', '27', '05', '06', '02', '0101FF0C0D0E0F10', '0101F', '01', '09', 'AT@3 HACK', 'ATPP01SV00', 'ATSH7E8', 'ATSH712', 'ATSH7E0X', 'ATSHDA10F1', 'ATMA', '', 'hello', '0300']) {
     assert.equal(checkCommand(c).allowed, false, `${c} should be blocked`);
   }
   assert.throws(() => assertAllowed('04'), /BLOCKED/);
@@ -247,6 +247,70 @@ test('Ford quirk: 0100 fails for "all modules" but discovery + recording still w
   assert.ok(rows.some((r) => r.pid === '0C' && r.ecu === '7E8'));
   assert.ok(rows.some((r) => r.pid === '0D' && r.ecu === '7E9'));
   assert.equal(t.target, '7DF');
+});
+
+test('multi-PID: allowlist accepts 2–6 mode 01 PIDs, nothing else', () => {
+  for (const ok of ['010C0D', '010C0D10', '010C0D100B055E']) assert.equal(checkCommand(ok).allowed, true, ok);
+  for (const bad of ['010C0D100B055E70', '010C0', '0904020A', '04', '0304', '14FF00', '0104X4']) assert.equal(checkCommand(bad).allowed, false, bad);
+});
+
+test('multi-PID: combined replies split only when lengths add up exactly', async () => {
+  const { PidLengths, splitMultiResponse } = await import('../js/multi-pid.js');
+  const L = new PidLengths().learnFromRows([
+    { ecu: '7E8', mode: '01', raw: '41 0C 1A F8' }, { ecu: '7E8', mode: '01', raw: '41 0D 32' },
+    { ecu: '7E8', mode: '01', raw: '41 70 3F 05 A0 03 E8 00 00 00 00 00' }, { ecu: '-', mode: '01', raw: 'NO_DATA' },
+  ]);
+  assert.equal(L.get('7E8', 0x70), 10);
+  const parts = splitMultiResponse({ ecu: '7E8', can: true, bytes: [0x41, 0x0C, 0x1A, 0xF8, 0x0D, 0x32] }, L, [0x0C, 0x0D]);
+  assert.deepEqual(parts.map((p) => p.bytes), [[0x41, 0x0C, 0x1A, 0xF8], [0x41, 0x0D, 0x32]]);
+  assert.equal(splitMultiResponse({ ecu: '7E8', bytes: [0x41, 0x0C, 0x1A, 0xF8, 0x0D] }, L, [0x0C, 0x0D]), null, 'truncated');
+  assert.equal(splitMultiResponse({ ecu: '7E8', bytes: [0x41, 0x0C, 0x1A, 0xF8, 0x05, 0x50] }, L, [0x0C, 0x05]), null, 'unknown length');
+  assert.equal(splitMultiResponse({ ecu: '7E8', bytes: [0x41, 0x0D, 0x32] }, L, [0x0C]), null, 'PID not requested');
+});
+
+async function recordFor(ms, { multiPid = true, carMulti = true } = {}) {
+  const { PidLengths } = await import('../js/multi-pid.js');
+  const { ecusByPid } = await import('../js/discovery.js');
+  const { elm, log } = await demoElm({ latencyMs: [20, 30], multiPid: carMulti });
+  const d = await runDiscovery(elm, { log });
+  const rows = [];
+  const sent = [];
+  const origSend = elm.send.bind(elm);
+  elm.send = (cmd, o) => { sent.push(cmd); return origSend(cmd, o); };
+  const rec = new Recorder({ elm, supportedPids: allSupportedPids(d), ecusByPid: ecusByPid(d), sink: { add: (r) => rows.push(...r) }, log, multiPid,
+    lengths: new PidLengths().learnFromRows(d.snapshot) });
+  rec.start();
+  await new Promise((r) => setTimeout(r, ms));
+  await rec.stop();
+  return { rec, rows, sent, pids: allSupportedPids(d), log };
+}
+
+test('multi-PID: demo car records every PID, ~3× more fast loops than one PID per request', async () => {
+  const single = await recordFor(3000, { multiPid: false });
+  const multi = await recordFor(3000);
+  assert.equal(multi.rec.multiStatus, 'on');
+  assert.equal(multi.rec.stats.multiFallbacks, 0);
+  assert.ok(multi.sent.some((c) => /^01([0-9A-F]{2}){2,6}$/.test(c)), 'combined requests were sent');
+  assert.ok(multi.sent.every((c) => c.length <= 14 || c.startsWith('AT')), 'never more than 6 PIDs');
+  const seen = new Set(multi.rows.map((r) => `${r.ecu}|${r.pid}`));
+  for (const p of multi.pids) assert.ok([...seen].some((k) => k.endsWith('|' + p.toString(16).toUpperCase().padStart(2, '0'))), `recorded PID ${p.toString(16)}`);
+  assert.ok(seen.has('7E9|0D'), 'second ECU still answers inside combined requests');
+  const ratio = multi.rec.stats.fastLoops / single.rec.stats.fastLoops;
+  console.log(`      fast loops in 3 s: one-per-request ${single.rec.stats.fastLoops}, multi ${multi.rec.stats.fastLoops} (×${ratio.toFixed(1)})`);
+  assert.ok(ratio >= 2, `speed-up ×${ratio.toFixed(1)}`);
+  // Values decoded the same way: speed and DPF temperatures are numbers in range
+  const v = multi.rows.filter((r) => r.name === 'Diesel particulate filter (DPF) temperature: Bank 1 inlet').map((r) => r.value);
+  assert.ok(v.length > 5 && v.every((x) => x > 50 && x < 800));
+});
+
+test('multi-PID: a car that ignores combined requests falls back without losing data', async () => {
+  const r = await recordFor(2500, { carMulti: false });
+  assert.match(r.rec.multiStatus, /^off/);
+  assert.ok(r.rec.stats.multiFallbacks >= 3);
+  // Every fast PID was still recorded (the failed combined requests were re-read one by one).
+  for (const p of r.rec.fast) assert.ok(r.rows.some((x) => x.pid === p.toString(16).toUpperCase().padStart(2, '0')), `recorded PID ${p.toString(16)}`);
+  assert.ok(r.sent.slice(-20).every((c) => c.length === 4 || c.startsWith('AT')), 'back to one PID per request');
+  assert.ok(r.log.toArray().some((e) => /switched off/.test(e.msg || e.message || JSON.stringify(e))));
 });
 
 test('requestIdFor maps response IDs to request IDs', async () => {
