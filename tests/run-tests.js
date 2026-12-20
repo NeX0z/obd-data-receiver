@@ -364,6 +364,93 @@ test('demo: PID 8B flags a regeneration while it happens', async () => {
   clock += 70_000; assert.equal(await flag(), 1);
 });
 
+// ------------------------------------------------------------ DPF cleaning detector
+// Rows shaped exactly like the recorder's (real Ford names), one loop every 1.2 s.
+function fordRows(minutes, at) {
+  const rows = [];
+  for (let t = 0; t <= minutes * 60_000; t += 1200) {
+    const { e1, e2, speed = 50, dpfIn = e1, flag = 0 } = at(t / 60_000);
+    rows.push(
+      { t, ecu: '7E8', mode: '01', pid: '0D', name: 'Vehicle speed', value: speed },
+      { t, ecu: '7E8', mode: '01', pid: '7C', name: 'Diesel particulate filter (DPF) temperature: Bank 1 inlet', value: dpfIn },
+      { t, ecu: '7E8', mode: '01', pid: '78', name: 'Exhaust gas temperature Bank 1: Sensor 1', value: e1 },
+      { t, ecu: '7E8', mode: '01', pid: '78', name: 'Exhaust gas temperature Bank 1: Sensor 2', value: e2 },
+      { t, ecu: '7E8', mode: '01', pid: '8B', name: 'Diesel aftertreatment status: DPF regeneration active (1 = yes)', value: flag },
+    );
+  }
+  return rows;
+}
+
+test('DPF detector: Ford-style cleaning found from exhaust temperatures (regen flag stays 0)', async () => {
+  const { detectRegenEvents } = await import('../js/dpf-detect.js');
+  // Like the real 20 Dec drive: normal for 6 min, then sensor 2 ~600 °C while sensor 1 ~370 °C, until min 16, then normal.
+  const rows = fordRows(20, (m) => (m >= 6 && m < 16 ? { e1: 370, e2: 600 } : { e1: 330, e2: 320 }));
+  const ev = detectRegenEvents(rows);
+  assert.equal(ev.length, 1);
+  assert.ok(Math.abs(ev[0].start_t - 6 * 60_000) <= 1200, `start ${ev[0].start_t}`);
+  assert.ok(Math.abs(ev[0].end_t - 16 * 60_000) <= 1200, `end ${ev[0].end_t}`);
+  assert.deepEqual(ev[0].detected_by, ['exhaust_temperatures']);
+  assert.equal(ev[0].still_active_at_end, false);
+  assert.ok(Math.abs(ev[0].distance_km - 50 * 10 / 60) < 0.2, `distance ${ev[0].distance_km}`);
+  assert.equal(ev[0].max_egt2_c, 600);
+});
+
+test('DPF detector: no false alarm from short spikes, hot normal driving or a cold catalyst', async () => {
+  const { detectRegenEvents } = await import('../js/dpf-detect.js');
+  const spikes = fordRows(10, (m) => ((m * 60) % 120 < 15 ? { e1: 380, e2: 600 } : { e1: 380, e2: 390 })); // 15 s spikes every 2 min
+  assert.equal(detectRegenEvents(spikes).length, 0, 'spikes');
+  const hot = fordRows(10, () => ({ e1: 430, e2: 470 })); // hard driving, both sensors hot
+  assert.equal(detectRegenEvents(hot).length, 0, 'hot');
+  const cold = fordRows(10, () => ({ e1: 300, e2: 200 })); // sensor 2 cooler (cold start)
+  assert.equal(detectRegenEvents(cold).length, 0, 'cold');
+  const coolish = fordRows(10, () => ({ e1: 250, e2: 420 })); // big gap but below 450 °C
+  assert.equal(detectRegenEvents(coolish).length, 0, 'below 450');
+});
+
+test('DPF detector: brief dips do not split one cleaning; running at the end is flagged', async () => {
+  const { detectRegenEvents } = await import('../js/dpf-detect.js');
+  // 30 s dip every 4 min (shorter than the 60 s end hold), still running when the recording ends.
+  const rows = fordRows(15, (m) => (m < 3 ? { e1: 300, e2: 300 } : (m * 60) % 240 < 30 ? { e1: 350, e2: 380 } : { e1: 360, e2: 590 }));
+  const ev = detectRegenEvents(rows);
+  assert.equal(ev.length, 1);
+  assert.equal(ev[0].still_active_at_end, true);
+});
+
+test('DPF detector: cars that set the PID 8B flag, or a very hot DPF inlet, are detected too', async () => {
+  const { detectRegenEvents } = await import('../js/dpf-detect.js');
+  const flagged = fordRows(5, (m) => ({ e1: 300, e2: 300, flag: m >= 1 && m < 3 ? 1 : 0 }));
+  const a = detectRegenEvents(flagged);
+  assert.equal(a.length, 1); assert.deepEqual(a[0].detected_by, ['car_regen_flag']);
+  const hotDpf = fordRows(5, (m) => ({ e1: 300, e2: 300, dpfIn: m >= 1 && m < 3 ? 600 : 300 }));
+  const b = detectRegenEvents(hotDpf);
+  assert.equal(b.length, 1); assert.deepEqual(b[0].detected_by, ['dpf_inlet_temperature']);
+});
+
+test('DPF detector: demo car cleaning is detected end-to-end and appears in the summary JSON', async () => {
+  const { DpfRegenDetector } = await import('../js/dpf-detect.js');
+  const { rowsFromMessage } = await import('../js/samples.js');
+  let clock = 1_000_000;
+  const { elm } = await demoElm({ now: () => clock });
+  const det = new DpfRegenDetector();
+  const all = [];
+  const changes = [];
+  for (let s = 0; s < 260; s += 2) { // demo cleaning runs from 45 s to 165 s; the end is confirmed 60 s later
+    clock = 1_000_000 + s * 1000;
+    for (const cmd of ['010D', '0178']) {
+      const r = await elm.query(cmd);
+      for (const row of rowsFromMessage(clock, '01', r.positive[0])) { all.push(row); const c = det.push(row); if (c) changes.push([c, s]); }
+    }
+  }
+  assert.equal(changes.length, 2, JSON.stringify(changes));
+  assert.equal(changes[0][0], 'started'); assert.ok(changes[0][1] >= 60 && changes[0][1] <= 110, `started at ${changes[0][1]} s`);
+  assert.equal(changes[1][0], 'ended');
+  const { dpfCleaningSection } = await import('../js/export.js');
+  const sec = dpfCleaningSection(all, all[0].t, all[all.length - 1].t);
+  assert.equal(sec.events_detected, 1);
+  assert.equal(sec.events[0].still_running_when_recording_stopped, false);
+  assert.ok(sec.events[0].max_egt_sensor2_c > 550);
+});
+
 test('CSV quoting and local ISO time', () => {
   const csv = buildCsv([{ t: 0, ecu: '7E8', mode: '01', pid: '03', name: 'Fuel system status: System 1', value: 'Open loop, "cold"', unit: '', raw: '41 03 01 00' }], 0);
   assert.ok(csv.includes('"Open loop, ""cold"""'));
