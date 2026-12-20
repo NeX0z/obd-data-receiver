@@ -81,6 +81,30 @@ select {
 .dpf-banner strong { color: var(--amber); display: block; font-size: 1.05rem; margin-bottom: 2px; }
 .dpf-banner.done { background: rgba(47, 191, 113, 0.12); border-color: var(--green); }
 .dpf-banner.done strong { color: var(--green); }
+/* Driving coach (Freestyle) */
+.coach { margin: 10px 0; padding: 12px; border-radius: 12px; background: var(--bg); border: 1px solid var(--line); }
+.coach-controls { display: flex; gap: 10px; align-items: flex-end; }
+.coach-field { flex: 1; margin-bottom: 8px; }
+.coach-voice { display: flex; align-items: center; gap: 6px; min-height: 48px; margin-bottom: 8px; white-space: nowrap; font-size: 0.9rem; }
+.coach-voice input { width: 22px; height: 22px; }
+.coach-live { display: flex; gap: 12px; align-items: stretch; }
+.coach-gear { min-width: 76px; text-align: center; border: 1px solid var(--line); border-radius: 10px; padding: 6px; }
+.coach-gear-value { display: block; font-size: 2.4rem; font-weight: 800; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.coach-rpm { flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 4px; }
+.coach-rpm-top { display: flex; justify-content: space-between; font-weight: 700; font-variant-numeric: tabular-nums; }
+.coach-bar { height: 18px; border-radius: 9px; background: #242935; overflow: hidden; }
+.coach-bar-fill { height: 100%; width: 0; border-radius: 9px; background: var(--muted); transition: width 0.2s linear; }
+.coach-bar-fill.z-low { background: var(--accent); }
+.coach-bar-fill.z-ok { background: var(--green); }
+.coach-bar-fill.z-power { background: var(--amber); }
+.coach-bar-fill.z-high { background: var(--amber); }
+.coach-bar-fill.z-shift { background: var(--red); }
+.coach-tip { margin-top: 10px; padding: 10px 12px; border-radius: 10px; font-size: 1.15rem; font-weight: 700;
+  background: rgba(61, 139, 253, 0.15); border: 1px solid var(--accent); }
+.coach-tip.warn { background: rgba(245, 165, 36, 0.16); border-color: var(--amber); }
+.coach-tip.urgent { background: rgba(229, 72, 77, 0.2); border-color: var(--red); font-size: 1.4rem; }
+.coach-note { margin-bottom: 0; }
+
 .error { color: var(--red); }
 .ok { color: var(--green); }
 
