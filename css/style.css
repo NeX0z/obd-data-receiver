@@ -105,6 +105,23 @@ select {
 .coach-tip.urgent { background: rgba(229, 72, 77, 0.2); border-color: var(--red); font-size: 1.4rem; }
 .coach-note { margin-bottom: 0; }
 
+/* Phone motion sensors */
+.motion-toggle { display: flex; align-items: center; gap: 8px; min-height: 44px; margin: 6px 0; font-size: 0.95rem; }
+.motion-toggle input { width: 22px; height: 22px; }
+.motion { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 10px 0; padding: 12px; border-radius: 12px; background: var(--bg); border: 1px solid var(--line); }
+.gmeter { position: relative; width: 140px; height: 140px; flex: none; }
+.gmeter-ring { position: absolute; inset: 0; border: 2px solid var(--line); border-radius: 50%; }
+.gmeter-ring.r2 { inset: 35px; }  /* inner ring = 0.25 g, outer = 0.5 g */
+.gmeter-axis { position: absolute; background: var(--line); }
+.gmeter-axis.h { left: 0; right: 0; top: 50%; height: 1px; }
+.gmeter-axis.v { top: 0; bottom: 0; left: 50%; width: 1px; }
+.gmeter-dot { position: absolute; left: 50%; top: 50%; width: 18px; height: 18px; margin: -9px 0 0 -9px; border-radius: 50%; background: var(--accent); transition: transform 0.2s linear; }
+.gmeter-dot.hot { background: var(--red); }
+.motion-values { flex: 1; min-width: 160px; display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; }
+.motion-values .span2 { grid-column: span 2; }
+.m-val { display: block; font-size: 1.15rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.motion > p { flex-basis: 100%; margin: 0; }
+
 .error { color: var(--red); }
 .ok { color: var(--green); }
 
