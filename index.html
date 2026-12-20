@@ -6,6 +6,8 @@
   <meta name="theme-color" content="#0f1115">
   <title>OBD Data Receiver</title>
   <link rel="stylesheet" href="css/style.css">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
 </head>
 <body>
   <header class="topbar">
@@ -57,6 +59,26 @@
       </div>
       <p id="record-status" class="muted small"></p>
       <div id="dpf-banner" class="dpf-banner" hidden></div>
+      <label id="motion-toggle" class="motion-toggle" hidden>
+        <input type="checkbox" id="motion-on"> Phone motion sensors (G-meter) — test feature
+      </label>
+      <div id="motion" class="motion" hidden>
+        <div class="gmeter" aria-label="G-meter">
+          <div class="gmeter-ring"></div>
+          <div class="gmeter-ring r2"></div>
+          <div class="gmeter-axis h"></div>
+          <div class="gmeter-axis v"></div>
+          <div id="gmeter-dot" class="gmeter-dot"></div>
+        </div>
+        <div class="motion-values">
+          <div><span class="stat-label">Forward</span><span id="m-fwd" class="m-val">–</span></div>
+          <div><span class="stat-label">Sideways</span><span id="m-lat" class="m-val">–</span></div>
+          <div><span class="stat-label">Turn rate</span><span id="m-yaw" class="m-val">–</span></div>
+          <div><span class="stat-label">Road grade</span><span id="m-grade" class="m-val">–</span></div>
+          <div class="span2"><span class="stat-label">Peaks</span><span id="m-peaks" class="small">–</span></div>
+        </div>
+        <p id="m-status" class="muted small"></p>
+      </div>
       <div id="coach" class="coach" hidden>
         <div class="coach-controls">
           <label class="field coach-field">
