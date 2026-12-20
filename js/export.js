@@ -94,6 +94,18 @@ export function summarizeSamples(samples) {
   }));
 }
 
+/** Log lines that belong to one session: lines tagged with its connection (Connect pressed),
+ * up to 5 s after it ended. Recordings saved before v1.4.1 have no tag: they use a time
+ * window from 60 s before discovery/recording started. */
+export function sessionLogFilter(session) {
+  const disc = session.discovery || {};
+  const conn = session.connection?.connected_at;
+  const to = session.ended_at ? session.ended_at + 5000 : Infinity;
+  if (conn != null) return (e) => e.conn === conn && e.t <= to;
+  const from = Math.min(disc.started_at ?? Infinity, session.started_at) - 60000;
+  return (e) => e.t >= from && e.t <= to;
+}
+
 /** Build the summary JSON object for one session. */
 export function buildSummary({ session, samples, log = [], appVersion }) {
   const disc = session.discovery || null;
@@ -108,6 +120,7 @@ export function buildSummary({ session, samples, log = [], appVersion }) {
   }
   const t0 = session.started_at;
   const tEnd = session.ended_at || samples[samples.length - 1]?.t || t0;
+  const sessionLog = log.filter(sessionLogFilter(session));
   return {
     app: { name: 'OBD Data Receiver', version: appVersion },
     file_kind: session.type,
@@ -141,6 +154,7 @@ export function buildSummary({ session, samples, log = [], appVersion }) {
     recording_summary: summarizeSamples(samples),
     recording_settings: session.recording_settings ?? null,
     csv_columns: CSV_COLUMNS,
-    log: log.slice(-800).map((e) => ({ time: isoLocal(e.t), level: e.level, msg: e.msg })),
+    log_scope: 'Only log lines from this connection (Connect pressed) until this recording ended',
+    log: sessionLog.slice(-800).map((e) => ({ time: isoLocal(e.t), level: e.level, msg: e.msg })),
   };
 }

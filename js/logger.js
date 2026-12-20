@@ -9,10 +9,13 @@ export class Logger {
     this.maxImportant = maxImportant;
     this.maxDebug = maxDebug;
     this.listeners = new Set();
+    // Set by the app on each Connect; every line is tagged with it so a summary only
+    // includes lines from its own car's connection.
+    this.connection = null;
   }
 
   log(level, msg) {
-    const entry = { t: Date.now(), level, msg: String(msg) };
+    const entry = { t: Date.now(), level, msg: String(msg), conn: this.connection };
     const list = level === 'debug' ? this.debugLines : this.important;
     const max = level === 'debug' ? this.maxDebug : this.maxImportant;
     list.push(entry);

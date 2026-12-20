@@ -14,7 +14,7 @@ import { shareFiles, downloadFiles } from './share.js';
 import { CARS, DEFAULT_CAR } from './cars.js';
 import { pidName, hex2 } from './pids.js';
 
-export const APP_VERSION = '1.4.0';
+export const APP_VERSION = '1.4.1';
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -115,6 +115,8 @@ function flushLogView() {
 // ---------------------------------------------------------------- connect
 async function connect(kind) {
   if (state.transport) await disconnect();
+  const connectedAt = Date.now(); // tags every log line from here on, so other cars' lines stay out of the summary
+  log.connection = connectedAt;
   setBusy(true);
   setPill('busy', 'Connecting…');
   $('connect-info').textContent = kind === 'demo' ? 'Starting demo car…' : 'Choose your scanner in the list (e.g. IOS-Vlink / Android-Vlink / OBDII)…';
@@ -138,6 +140,7 @@ async function connect(kind) {
     const info = await state.elm.init({ onStep: (t) => { $('connect-info').textContent = t; } });
     state.connection = {
       source: kind,
+      connected_at: connectedAt,
       protocol: info.protocol,
       adapter: info.adapter,
       ble: kind === 'ble' ? { ...transport.info } : null,
@@ -171,6 +174,7 @@ async function disconnect() {
   if (state.elm) state.elm.ready = false;
   state.elm = null;
   try { await t?.disconnect(); } catch { /* ignore */ }
+  log.connection = null;
   setPill('off', 'Not connected');
   refreshButtons();
 }
