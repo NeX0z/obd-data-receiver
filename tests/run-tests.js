@@ -13,6 +13,7 @@ import { Recorder } from '../js/recorder.js';
 import { buildCsv, buildSummary, fileNames, CSV_COLUMNS, isoLocal } from '../js/export.js';
 import { Logger } from '../js/logger.js';
 import { DriveCoach, estimateGear, rpmZone, FREESTYLE } from '../js/coach.js';
+import { MotionTracker, fakeSample, mountMatrix, startPhoneSensors, FakeMotionSource } from '../js/motion.js';
 import fs from 'node:fs';
 
 const tests = [];
@@ -490,6 +491,32 @@ test('DPF detector: demo car cleaning is detected end-to-end and appears in the 
   assert.ok(sec.events[0].max_egt_sensor2_c > 550);
 });
 
+test('DPF detector: a pause and restart counts as ONE cleaning (like driver S, 20 Dec); a real gap makes two', async () => {
+  const { detectRegenEvents, DpfRegenDetector } = await import('../js/dpf-detect.js');
+  // cleaning 1-3 min, sensors equal 3-5.5 min, cleaning again 5.5-12 min
+  const hot = { e1: 300, e2: 570 }, normal = { e1: 300, e2: 330 };
+  const paused = fordRows(14, (m) => ((m >= 1 && m < 3) || (m >= 5.5 && m < 12) ? hot : normal));
+  const det = new DpfRegenDetector();
+  const changes = paused.map((r) => det.push(r)).filter(Boolean);
+  assert.deepEqual(changes, ['started', 'ended', 'resumed', 'ended']);
+  const ev = det.finish(paused[paused.length - 1].t);
+  assert.equal(ev.length, 1);
+  assert.equal(ev[0].pauses, 1);
+  assert.ok(Math.abs(ev[0].paused_s - 150) <= 3, `paused ${ev[0].paused_s} s`);
+  assert.ok(Math.abs(ev[0].duration_s - 11 * 60) <= 3, `duration ${ev[0].duration_s} s`);
+  assert.ok(Math.abs(ev[0].distance_km - 50 * 11 / 60) < 0.2, `distance ${ev[0].distance_km}`);
+  // 8 minutes apart = two separate cleanings
+  const two = detectRegenEvents(fordRows(25, (m) => ((m >= 1 && m < 5) || (m >= 13 && m < 20) ? hot : normal)));
+  assert.equal(two.length, 2);
+  assert.ok(!two[0].pauses && !two[1].pauses);
+  const { dpfCleaningSection } = await import('../js/export.js');
+  const sec = dpfCleaningSection(paused, 0, paused[paused.length - 1].t);
+  assert.equal(sec.events_detected, 1);
+  assert.equal(sec.events[0].pauses, 1);
+  assert.equal(sec.events[0].paused_min, 2.5);
+  assert.equal(sec.events[0].cleaning_min_without_pauses, 8.5);
+});
+
 test('CSV quoting and local ISO time', () => {
   const csv = buildCsv([{ t: 0, ecu: '7E8', mode: '01', pid: '03', name: 'Fuel system status: System 1', value: 'Open loop, "cold"', unit: '', raw: '41 03 01 00' }], 0);
   assert.ok(csv.includes('"Open loop, ""cold"""'));
@@ -603,10 +630,196 @@ test('coach: Off mode is silent; old readings are ignored; mode changes are reco
   assert.equal(s.speed, null);
 });
 
+test('coach: never suggests 1st gear while moving (fix for "Drop to 1" on 20 Dec)', () => {
+  // 2nd gear, slow and labouring / pushing below the boost: the only lower gear is 1st
+  const s = new DriveCoach({ mode: 'smooth' });
+  assert.equal(coachDrive(s, 0, 30000, () => ({ speed: 18, rpm: inGear(18, 2), load: 95, coolant: 85 })).length, 0, 'smooth');
+  const f = new DriveCoach({ mode: 'fun' });
+  const tips = coachDrive(f, 0, 3000, (t) => { const v = 14 + t / 500; return { speed: v, rpm: inGear(v, 2), load: 100, coolant: 85 }; });
+  assert.equal(tips.filter((x) => /\b1\b/.test(x.text)).length, 0, JSON.stringify(tips));
+  // 3rd gear still gets "drop to 2"
+  const g = new DriveCoach({ mode: 'fun' });
+  const ok = coachDrive(g, 0, 3000, (t) => { const v = 30 + t / 500; return { speed: v, rpm: inGear(v, 3), load: 100, coolant: 85 }; });
+  assert.equal(ok[0]?.text, 'Drop to 2 — into the boost.');
+});
+
+test('coach: DPF tip repeats at most every 90 s (was 9 times in 6 min on 20 Dec)', () => {
+  const d = new DriveCoach({ mode: 'smooth' });
+  d.dpfActive = true;
+  const tips = coachDrive(d, 0, 360000, () => ({ speed: 65, rpm: inGear(65, 5), load: 40, coolant: 88 }));
+  const dpf = tips.filter((x) => x.id === 'dpf_low_rpm');
+  assert.ok(dpf.length >= 3 && dpf.length <= 4, `${dpf.length} DPF tips in 6 min`);
+  for (let i = 1; i < dpf.length; i++) assert.ok(dpf[i].t - dpf[i - 1].t >= 90000);
+});
+
+test('app: coach mode is locked while recording; offline copy version matches the app', () => {
+  const app = fs.readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
+  assert.match(app, /\$\('coach-mode'\)\.disabled = recording/);
+  const sw = fs.readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
+  const appV = app.match(/APP_VERSION = '([^']+)'/)[1];
+  assert.equal(sw.match(/VERSION = '([^']+)'/)[1], appV, 'sw.js VERSION must equal APP_VERSION');
+  // every app file is in the offline list, and every listed file exists
+  const listed = [...sw.matchAll(/'\.\/([^']*)'/g)].map((m) => m[1]).filter(Boolean);
+  for (const f of listed) assert.ok(fs.existsSync(new URL(`../${f}`, import.meta.url)), `missing ${f}`);
+  for (const f of fs.readdirSync(new URL('../js/', import.meta.url))) assert.ok(listed.includes(`js/${f}`), `not cached: js/${f}`);
+  // the offline copy only serves the app's own files: no other web address in it
+  assert.ok(!/https?:\/\//.test(sw));
+});
+
 test('coach never talks to the car: no imports, so it cannot send any command', () => {
   const src = fs.readFileSync(new URL('../js/coach.js', import.meta.url), 'utf8');
   assert.ok(!/^\s*import\s/m.test(src));
   assert.ok(!/\b(send|write|elm|transport)\s*\(/i.test(src));
+});
+
+// ------------------------------------------------------------ phone motion sensors
+// Simulates a drive: sensors at 50 Hz (phone mounted at an odd angle, with offsets and noise),
+// OBD speed every 200 ms, tracker ticks every 250 ms. plan(t) gives the car's true motion.
+function motionDrive(plan, { ms = 30000, mount = { yawDeg: 37, pitchDeg: 65, rollDeg: -12 }, extra, seed = 1 } = {}) {
+  let r = seed;
+  const random = () => { r = (r * 16807) % 2147483647; return r / 2147483647; };
+  const M = mountMatrix(mount);
+  const tr = new MotionTracker();
+  tr.start(0);
+  let v = 0;
+  const ticks = [];
+  for (let t = 0; t <= ms; t += 20) {
+    const p = plan(t);
+    v = Math.max(0, v + (p.fwd || 0) * 0.02 * 3.6);
+    const car = { ...p, lat: (v / 3.6) * ((p.yawDps || 0) * Math.PI / 180) };
+    let smp = fakeSample(t, car, M, { accBias: [0.08, -0.05, 0.03], gyroBias: [0.5, -0.3, 0.2], noise: 0.2, random });
+    if (extra) smp = extra(t, smp, M) || smp;
+    tr.pushSample(smp);
+    if (t % 200 === 0) tr.pushObd({ t, pid: '0D', value: Math.round(v) });
+    if (t % 250 === 0) ticks.push({ t, v, ...tr.tick(t) });
+  }
+  return { tr, ticks, at: (t) => ticks.find((x) => x.t === t) };
+}
+const commute = (t) => {
+  if (t < 4000) return {};                       // parked: zeroing
+  if (t < 12000) return { fwd: 1.5 };            // 0.15 g pull-away
+  if (t < 20000) return { yawDps: 15 };          // left bend ≈ 0.32 g
+  if (t < 24000) return { gradePct: 8 };         // hill
+  if (t < 26500) return { fwd: -4 };             // 0.41 g braking
+  return {};
+};
+
+test('motion: zeroes while stopped, then learns forward from OBD speed (phone at any angle)', () => {
+  const { tr, at } = motionDrive(commute);
+  assert.equal(at(3000).status, 'learning', 'zeroed after 2 s stopped, forward not known yet');
+  const a = at(11000);
+  assert.equal(a.status, 'ready');
+  assert.ok(Math.abs(a.fwdG - 0.153) < 0.02, `forward ${a.fwdG}`);
+  assert.ok(Math.abs(a.latG) < 0.02, `no sideways while going straight: ${a.latG}`);
+  assert.ok(Math.abs(a.gradePct) < 1, `flat road reads ~0 %: ${a.gradePct}`);
+  assert.ok(Math.abs(a.yawDps) < 1, 'gyro drift removed');
+  const brake = at(26000);
+  assert.ok(Math.abs(brake.fwdG + 0.41) < 0.03, `braking ${brake.fwdG}`);
+  assert.ok(tr.summary().phone_vs_obd_forward_mean_diff_g < 0.03);
+});
+
+test('motion: works for other phone mounts too (upright, flat, sideways)', () => {
+  for (const mount of [{ yawDeg: 0, pitchDeg: 90, rollDeg: 0 }, { yawDeg: 180, pitchDeg: 0, rollDeg: 0 }, { yawDeg: -70, pitchDeg: 80, rollDeg: 90 }]) {
+    const { at } = motionDrive(commute, { mount });
+    assert.ok(Math.abs(at(11000).fwdG - 0.153) < 0.02, JSON.stringify(mount));
+    assert.ok(Math.abs(at(18000).latG - 0.32) < 0.03, `left bend ${at(18000).latG} ${JSON.stringify(mount)}`);
+  }
+});
+
+test('motion: bend is reported with the right side and matches speed × turn rate', () => {
+  const { ticks, at, tr } = motionDrive(commute);
+  const s = at(18000);
+  assert.ok(s.latG > 0.29 && s.yawDps > 14, `left: lat ${s.latG}, yaw ${s.yawDps}`);
+  assert.ok(Math.abs(s.latG - s.expectedLatG) < 0.03);
+  assert.ok(at(23500).gradePct > 6, `hill ${at(23500).gradePct}`);
+  const corners = ticks.flatMap((x) => x.events).filter((e) => e.kind === 'hard_corner');
+  assert.equal(corners.length, 1, 'one alert per bend');
+  assert.equal(corners[0].side, 'left');
+  assert.equal(tr.summary().obd_hard_brakes_confirmed_by_phone, 1);
+});
+
+test('motion: bumps and potholes alone never raise an alert (phone and OBD must agree)', () => {
+  const smooth = (t) => (t < 4000 ? {} : t < 14000 ? { fwd: 1.5 } : {});
+  // 0.8 g jolts for 0.1 s every second, forward and sideways, with no matching speed change or turning
+  const bumps = (t, smp, M) => {
+    if (t < 15000 || t % 1000 >= 100) return null;
+    const j = fakeSample(t, { fwd: 8, lat: -8 }, M);
+    const z = fakeSample(t, {}, M);
+    return { ...smp, acc: smp.acc.map((x, i) => x + j.acc[i] - z.acc[i]), accG: smp.accG.map((x, i) => x + j.accG[i] - z.accG[i]) };
+  };
+  const { ticks } = motionDrive(smooth, { ms: 30000, extra: bumps });
+  assert.deepEqual(ticks.flatMap((x) => x.events), []);
+});
+
+test('motion: hard acceleration needs both phone and OBD; coach speaks it once, never doubles braking', () => {
+  const launch = (t) => (t < 4000 ? {} : t < 6000 ? { fwd: 1.5 } : t < 6500 ? {} : t < 9500 ? { fwd: 3.9 } : {});
+  const { ticks } = motionDrive(launch, { ms: 12000 });
+  const evs = ticks.flatMap((x) => x.events);
+  assert.deepEqual(evs.map((e) => e.kind), ['hard_accel']);
+  const c = new DriveCoach({ mode: 'smooth' });
+  assert.equal(c.motionTip(evs[0], 100000)?.text, 'Hard acceleration. Press the pedal more gently.');
+  assert.equal(c.motionTip(evs[0], 101000), null, 'rate-limited');
+  assert.equal(c.motionTip({ kind: 'hard_brake' }, 200000), null, 'braking stays with the OBD rule');
+  assert.equal(new DriveCoach({ mode: 'fun' }).motionTip(evs[0], 1), null, 'no pedal nagging in Fun mode');
+  assert.equal(new DriveCoach({ mode: 'fun' }).motionTip({ kind: 'hard_corner', side: 'left' }, 1)?.text, 'Hard cornering to the left. Slow down before the bend.');
+  assert.equal(new DriveCoach({ mode: 'off' }).motionTip({ kind: 'hard_corner', side: 'left' }, 1), null);
+});
+
+test('motion: rows for the CSV and a smoothness score in the summary', () => {
+  const calm = (t) => (t < 4000 ? {} : t < 12000 ? { fwd: 1.0 } : t < 20000 ? { yawDps: 3 } : {}); // 0.1 g pull-away
+  const { at, tr } = motionDrive(calm, { ms: 25000 });
+  const rows = at(15000).rows;
+  assert.deepEqual(rows.map((x) => x.pid), ['GX', 'GY', 'YAW', 'GRADE', 'ROLL']);
+  assert.ok(rows.every((x) => x.ecu === 'PHONE' && typeof x.value === 'number'));
+  const sum = tr.summary();
+  assert.equal(sum.status, 'ready');
+  assert.ok(sum.smoothness_score_0_100 >= 85, `calm drive scores high: ${sum.smoothness_score_0_100}`);
+  assert.ok(sum.sensor_rate_hz >= 45);
+  const hard = motionDrive(commute).tr.summary().smoothness_score_0_100;
+  assert.ok(hard < sum.smoothness_score_0_100);
+});
+
+test('motion: missing sensors switch only the motion feature off; nothing throws', () => {
+  const tr = new MotionTracker();
+  tr.start(0);
+  tr.pushObd({ t: 1000, pid: '0D', value: 40 });
+  assert.equal(tr.tick(1000).status, 'waiting');
+  const s = tr.tick(4000);
+  assert.equal(s.status, 'no-sensor');
+  assert.deepEqual(s.rows, []);
+  assert.equal(tr.summary().status, 'no sensor data');
+  assert.equal(startPhoneSensors(() => {}, { win: undefined }).ok, false, 'Node / laptop without the API');
+  assert.equal(startPhoneSensors(() => {}, { win: { addEventListener() {} } }).ok, false, 'browser without DeviceMotionEvent');
+  // never stopped long enough to zero: values stay empty, no rows
+  const moving = new MotionTracker(); moving.start(0);
+  for (let t = 0; t < 5000; t += 20) moving.pushSample(fakeSample(t, { fwd: 1 }, mountMatrix()));
+  moving.pushObd({ t: 4800, pid: '0D', value: 50 });
+  const m = moving.tick(5000);
+  assert.equal(m.status, 'calibrating');
+  assert.deepEqual(m.rows, []);
+});
+
+test('motion: phone moved in the holder → zeroes again and relearns the forward direction', () => {
+  // 0–43 km/h, brake to a full stop (~19.6 s), phone re-mounted at 20 s while stopped, then drive again
+  const plan = (t) => (t < 4000 ? {} : t < 12000 ? { fwd: 1.5 } : t < 20000 ? { fwd: -1.6 } : t < 25000 ? {} : t < 33000 ? { fwd: 1.5 } : {});
+  const M2 = mountMatrix({ yawDeg: 120, pitchDeg: 20, rollDeg: 30 });
+  const { at } = motionDrive(plan, { ms: 34000, extra: (t) => (t >= 20000 ? fakeSample(t, { fwd: plan(t).fwd || 0 }, M2, { noise: 0.2 }) : null) });
+  assert.equal(at(19000).status, 'ready');
+  assert.equal(at(24000).status, 'learning', 'forgot the old direction after re-zeroing');
+  assert.ok(Math.abs(at(32500).fwdG - 0.153) < 0.025, `relearned: ${at(32500).fwdG}`);
+});
+
+test('motion: demo fake sensors are consistent with the demo speed', () => {
+  let kmh = 0;
+  const src = new FakeMotionSource({ getSpeedKmh: () => kmh });
+  const tr = new MotionTracker(); tr.start(0);
+  for (let t = 0; t <= 20000; t += 33) {
+    kmh = t < 3000 ? 0 : Math.min(60, (t - 3000) * 0.006);
+    tr.pushSample(src.sampleAt(t));
+    if (t % 198 === 0) tr.pushObd({ t, pid: '0D', value: Math.round(kmh) });
+    if (t % 264 === 0) tr.tick(t);
+  }
+  assert.equal(tr.summary().status, 'ready');
 });
 
 // ------------------------------------------------------------ runner
