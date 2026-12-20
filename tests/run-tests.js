@@ -12,6 +12,8 @@ import { runDiscovery, allSupportedPids } from '../js/discovery.js';
 import { Recorder } from '../js/recorder.js';
 import { buildCsv, buildSummary, fileNames, CSV_COLUMNS, isoLocal } from '../js/export.js';
 import { Logger } from '../js/logger.js';
+import { DriveCoach, estimateGear, rpmZone, FREESTYLE } from '../js/coach.js';
+import fs from 'node:fs';
 
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
@@ -492,6 +494,119 @@ test('CSV quoting and local ISO time', () => {
   const csv = buildCsv([{ t: 0, ecu: '7E8', mode: '01', pid: '03', name: 'Fuel system status: System 1', value: 'Open loop, "cold"', unit: '', raw: '41 03 01 00' }], 0);
   assert.ok(csv.includes('"Open loop, ""cold"""'));
   assert.match(isoLocal(Date.now()), /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d$/);
+});
+
+// ------------------------------------------------------------ driving coach
+// Feeds speed/rpm/load/coolant rows every 200 ms and ticks the coach every 250 ms, like the app.
+// fn(tMs) returns { speed, rpm, load, coolant } for that moment. Returns the tips given.
+function coachDrive(coach, fromMs, toMs, fn) {
+  const tips = [];
+  let nextTick = fromMs;
+  for (let t = fromMs; t <= toMs; t += 50) {
+    if ((t - fromMs) % 200 === 0) {
+      const v = fn(t);
+      for (const [pid, key] of [['0D', 'speed'], ['0C', 'rpm'], ['04', 'load'], ['05', 'coolant']]) {
+        if (v[key] != null) coach.push({ t, pid, name: key, value: v[key] });
+      }
+    }
+    if (t >= nextTick) {
+      nextTick += 250;
+      const s = coach.tick(t);
+      if (s.tip) tips.push({ t, ...s.tip });
+    }
+  }
+  return tips;
+}
+const inGear = (speed, gear) => speed * 1000 / FREESTYLE.gears[gear - 1].kmhPer1000;
+
+test('coach: gear is worked out from speed and rpm using the Freestyle\'s measured ratios', () => {
+  assert.equal(estimateGear(45, inGear(45, 2)), 2);
+  assert.equal(estimateGear(60, inGear(60, 4)), 4);
+  assert.equal(estimateGear(95, 2000), 5);
+  assert.equal(estimateGear(0, 800), null, 'stopped');
+  assert.equal(estimateGear(40, 1800), null, '22 km/h per 1000 rpm is between gears (clutch slipping or pressed)');
+  assert.equal(rpmZone(1900, 'smooth', 85), 'ok');
+  assert.equal(rpmZone(1200, 'smooth', 85), 'low');
+  assert.equal(rpmZone(3700, 'fun', 85), 'shift');
+  assert.equal(rpmZone(2600, 'fun', 50), 'shift', 'cold engine: shift light at 2500 rpm');
+  assert.equal(rpmZone(2200, 'fun', 85), 'power');
+});
+
+test('coach smooth: labouring engine gets "shift down" after 2 s, then at most every 20 s', () => {
+  const c = new DriveCoach({ mode: 'smooth' });
+  // 45 km/h in 4th = 1197 rpm with the pedal down: the lugging pattern from the 20 Dec drive
+  const tips = coachDrive(c, 0, 30000, () => ({ speed: 45, rpm: inGear(45, 4), load: 95, coolant: 85 }));
+  assert.equal(tips.length, 2);
+  assert.equal(tips[0].text, 'Engine is labouring. Shift down to 3.');
+  assert.ok(tips[0].t >= 2000 && tips[0].t <= 2500, `first tip at ${tips[0].t} ms`);
+  assert.ok(tips[1].t - tips[0].t >= 20000);
+  assert.deepEqual(c.summary().tips_given, { lugging: 2 });
+});
+
+test('coach smooth: light-throttle cruising in the right gear gets no tips', () => {
+  const c = new DriveCoach({ mode: 'smooth' });
+  const tips = coachDrive(c, 0, 60000, () => ({ speed: 70, rpm: inGear(70, 5), load: 40, coolant: 88 }));
+  assert.equal(tips.length, 0);
+});
+
+test('coach smooth: high rpm at light throttle suggests the next gear; DPF cleaning asks for 1500+ rpm', () => {
+  const c = new DriveCoach({ mode: 'smooth' });
+  const up = coachDrive(c, 0, 5000, () => ({ speed: 70, rpm: inGear(70, 3), load: 30, coolant: 88 }));
+  assert.equal(up[0]?.text, 'Shift up to 4 — smoother and saves fuel.');
+  const d = new DriveCoach({ mode: 'smooth' });
+  d.dpfActive = true;
+  const dpf = coachDrive(d, 0, 7000, () => ({ speed: 65, rpm: inGear(65, 5), load: 40, coolant: 88 }));
+  assert.equal(dpf[0]?.text, 'DPF cleaning: keep 1500 to 2300 rpm. Try gear 4.');
+});
+
+test('coach: hard braking (≥ 0.35 g) is flagged in every mode except Off', () => {
+  for (const mode of ['smooth', 'fun', 'off']) {
+    const c = new DriveCoach({ mode });
+    // 60 → 45 km/h in 1 s = 0.42 g
+    const tips = coachDrive(c, 0, 3000, (t) => {
+      const speed = t < 1000 ? 60 : Math.max(45, 60 - (t - 1000) * 0.015);
+      return { speed, rpm: Math.max(800, inGear(speed, 4)), load: 0, coolant: 85 };
+    });
+    const hard = tips.filter((x) => x.id === 'hard_brake');
+    assert.equal(hard.length, mode === 'off' ? 0 : 1, mode);
+  }
+});
+
+test('coach fun: waits for a warm engine, then calls the shift at 3600 rpm', () => {
+  const cold = new DriveCoach({ mode: 'fun' });
+  const coldTips = coachDrive(cold, 0, 10000, () => ({ speed: 63, rpm: 3700, load: 95, coolant: 60 }));
+  assert.deepEqual(coldTips.map((x) => x.id), ['fun_cold'], 'only the warm-up note while cold');
+  const warm = new DriveCoach({ mode: 'fun' });
+  const tips = coachDrive(warm, 0, 2000, () => ({ speed: 63, rpm: inGear(63, 2), load: 95, coolant: 85 }));
+  assert.equal(tips[0]?.text, 'Shift now!');
+  assert.equal(tips[0]?.level, 'urgent');
+});
+
+test('coach fun: "drop a gear" only when accelerating below the boost, not when cruising', () => {
+  const c = new DriveCoach({ mode: 'fun' });
+  // 5th gear, 60 → 64 km/h over 2 s (≈ 0.057 g), pedal down
+  const tips = coachDrive(c, 0, 2500, (t) => { const s = 60 + t / 500; return { speed: s, rpm: inGear(s, 5), load: 100, coolant: 85 }; });
+  assert.equal(tips[0]?.text, 'Drop to 4 — into the boost.');
+  const cruise = new DriveCoach({ mode: 'fun' });
+  // this diesel shows ~100% load even at a steady 60 km/h; that alone must not trigger it
+  assert.equal(coachDrive(cruise, 0, 20000, () => ({ speed: 60, rpm: inGear(60, 5), load: 100, coolant: 85 })).length, 0);
+});
+
+test('coach: Off mode is silent; old readings are ignored; mode changes are recorded', () => {
+  const c = new DriveCoach({ mode: 'off' });
+  assert.equal(coachDrive(c, 0, 10000, () => ({ speed: 45, rpm: inGear(45, 4), load: 95, coolant: 85 })).length, 0);
+  c.setMode('fun');
+  c.setMode('nonsense');
+  assert.deepEqual(c.summary().modes_used, ['off', 'fun']);
+  const s = c.tick(20000); // last reading was 10 s ago
+  assert.equal(s.gear, null);
+  assert.equal(s.speed, null);
+});
+
+test('coach never talks to the car: no imports, so it cannot send any command', () => {
+  const src = fs.readFileSync(new URL('../js/coach.js', import.meta.url), 'utf8');
+  assert.ok(!/^\s*import\s/m.test(src));
+  assert.ok(!/\b(send|write|elm|transport)\s*\(/i.test(src));
 });
 
 // ------------------------------------------------------------ runner
