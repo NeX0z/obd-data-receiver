@@ -13,8 +13,9 @@ import { buildCsv, buildSummary, fileNames } from './export.js';
 import { shareFiles, downloadFiles } from './share.js';
 import { CARS, DEFAULT_CAR } from './cars.js';
 import { pidName, hex2 } from './pids.js';
+import { DriveCoach, MODES as COACH_MODES } from './coach.js';
 
-export const APP_VERSION = '1.4.1';
+export const APP_VERSION = '1.5.0';
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -35,7 +36,70 @@ const state = {
   busy: false,
   prepared: null, // { sessionId, files } ready-to-share export
   dpf: null,      // DpfRegenDetector while recording
+  coach: null,    // DriveCoach while recording the Freestyle
+  coachTimer: null,
+  coachTipAt: 0,
 };
+
+// ---------- Driving coach (Freestyle only: gear ratios were measured on that car) ----------
+const COACH_NOTES = {
+  off: 'Coach is off. Choose Smooth or Fun; it works while recording.',
+  smooth: 'Smooth: tips for fuel, DPF health and less engine strain. Tips are spoken so your eyes stay on the road.',
+  fun: 'Fun: shift points for the strongest pull (torque 1750–3000 rpm, shift near 3600). Only on empty, safe roads and within speed limits. Waits until the coolant reaches 75 °C.',
+};
+const ZONE_TEXT = {
+  smooth: { low: 'Below 1500 rpm', ok: 'Smooth band 1500–2300 rpm', high: 'Higher than needed', none: '' },
+  fun: { low: 'Below the boost', ok: 'Warming up — keep under 2500 rpm', power: 'Power band', shift: 'SHIFT', none: '' },
+};
+const coachMode = () => $('coach-mode').value;
+
+function refreshCoachPanel() {
+  const show = car() === 'freestyle';
+  $('coach').hidden = !show;
+  $('coach-note').textContent = COACH_NOTES[coachMode()];
+  if (!show || !state.coach) {
+    $('coach-gear').textContent = '–';
+    $('coach-rpm').textContent = '– rpm';
+    $('coach-speed').textContent = '– km/h';
+    $('coach-bar-fill').style.width = '0';
+    $('coach-zone').textContent = '';
+  }
+}
+
+function speak(text) {
+  if (!$('coach-voice').checked || !('speechSynthesis' in window)) return;
+  try {
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'en-IN';
+    u.rate = 1.05;
+    speechSynthesis.speak(u);
+  } catch { /* speech not available */ }
+}
+
+function coachTick() {
+  const c = state.coach;
+  if (!c) return;
+  c.dpfActive = !!state.dpf?.active;
+  const s = c.tick(Date.now());
+  $('coach-gear').textContent = s.gear ?? '–'; // unknown: stopped, clutch pressed or between gears
+  $('coach-rpm').textContent = s.rpm != null ? `${Math.round(s.rpm)} rpm` : '– rpm';
+  $('coach-speed').textContent = s.speed != null ? `${s.speed} km/h` : '– km/h';
+  const fill = $('coach-bar-fill');
+  fill.style.width = s.rpm != null ? `${Math.min(100, (s.rpm / 4500) * 100)}%` : '0';
+  fill.className = `coach-bar-fill z-${s.zone}`;
+  $('coach-zone').textContent = s.mode === 'off' ? '' : (ZONE_TEXT[s.mode][s.zone] ?? '');
+  const el = $('coach-tip');
+  if (!el.hidden && Date.now() - state.coachTipAt > 10000) el.hidden = true; // old tips fade
+  if (s.tip) {
+    state.coachTipAt = Date.now();
+    el.hidden = false;
+    el.className = `coach-tip ${s.tip.level}`;
+    el.textContent = s.tip.text;
+    speak(s.tip.text);
+    log.info(`Coach: ${s.tip.text}`);
+  }
+}
 
 // ---------- DPF cleaning banner ----------
 const minSince = (t) => Math.max(0, Math.round((Date.now() - t) / 60000));
@@ -298,12 +362,19 @@ async function startRecording() {
     state.writer = new SampleWriter(state.store, state.sessionId, { log });
     state.dpf = new DpfRegenDetector();
     updateDpfBanner();
+    state.coach = car() === 'freestyle' ? new DriveCoach({ mode: coachMode() }) : null;
+    $('coach-tip').hidden = true;
+    refreshCoachPanel();
     state.recorder = new Recorder({
       elm: state.elm, supportedPids: pids, ecusByPid: ecusByPid(disc), sink: state.writer, log,
       lengths: new PidLengths().learnFromRows(snapshot || []),
       onStatus: (s) => { $('record-status').textContent = s; },
       onRows: (rows) => {
-        for (const r of rows) { const change = state.dpf.push(r); if (change) onDpfChange(change); }
+        for (const r of rows) {
+          const change = state.dpf.push(r);
+          if (change) onDpfChange(change);
+          state.coach?.push(r);
+        }
       },
     });
     state.recorder.start().catch((e) => log.error(`Recorder stopped: ${e.message}`));
@@ -312,6 +383,7 @@ async function startRecording() {
     await acquireWakeLock();
     setPill('rec', 'Recording');
     state.uiTimer = setInterval(updateRecordingUi, 1000);
+    if (state.coach) state.coachTimer = setInterval(coachTick, 250);
     state.metaTimer = setInterval(() => {
       state.store.updateSession(state.sessionId, { row_count: state.writer.written, last_sample_at: Date.now() }).catch(() => {});
     }, 10000);
@@ -329,6 +401,7 @@ async function stopRecording() {
   await state.recorder.stop();
   clearInterval(state.uiTimer);
   clearInterval(state.metaTimer);
+  clearInterval(state.coachTimer);
   await state.writer.close();
   const rs = state.recorder.stats;
   await state.store.updateSession(state.sessionId, {
@@ -337,8 +410,11 @@ async function stopRecording() {
       full_sweep_interval_s: 10, sweep_requests_per_loop: 3,
       multi_pid: state.recorder.multiStatus, multi_pid_requests: rs.multiRequests, multi_pid_fallbacks: rs.multiFallbacks,
       fast_loops_per_s: rs.loopHz, last_full_sweep_s: rs.sweepSeconds,
+      coach: state.coach ? state.coach.summary() : null,
     },
   });
+  state.coach = null;
+  refreshCoachPanel();
   updateRecordingUi();
   if (state.dpf?.active) {
     const ev = state.dpf.current;
@@ -478,7 +554,19 @@ async function main() {
   $('app-version').textContent = `v${APP_VERSION}`;
   const savedCar = localStorage.getItem('car');
   $('car-select').value = CARS[savedCar] ? savedCar : DEFAULT_CAR;
-  $('car-select').addEventListener('change', () => localStorage.setItem('car', car()));
+  $('car-select').addEventListener('change', () => { localStorage.setItem('car', car()); refreshCoachPanel(); });
+
+  const savedMode = localStorage.getItem('coachMode');
+  $('coach-mode').value = COACH_MODES.includes(savedMode) ? savedMode : 'smooth';
+  $('coach-voice').checked = localStorage.getItem('coachVoice') !== 'off';
+  $('coach-mode').addEventListener('change', () => {
+    localStorage.setItem('coachMode', coachMode());
+    state.coach?.setMode(coachMode());
+    if (state.coach) log.info(`Coach mode: ${coachMode()}`);
+    refreshCoachPanel();
+  });
+  $('coach-voice').addEventListener('change', () => localStorage.setItem('coachVoice', $('coach-voice').checked ? 'on' : 'off'));
+  refreshCoachPanel();
 
   if (!BleTransport.isSupported()) {
     $('ble-warning').hidden = false;
