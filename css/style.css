@@ -76,6 +76,11 @@ select {
 .muted { color: var(--muted); }
 .small { font-size: 0.85rem; }
 .warn { color: var(--amber); }
+.dpf-banner { margin: 10px 0; padding: 12px 14px; border-radius: 12px; font-size: 0.95rem; line-height: 1.4;
+  background: rgba(245, 165, 36, 0.16); border: 1px solid var(--amber); color: var(--text); }
+.dpf-banner strong { color: var(--amber); display: block; font-size: 1.05rem; margin-bottom: 2px; }
+.dpf-banner.done { background: rgba(47, 191, 113, 0.12); border-color: var(--green); }
+.dpf-banner.done strong { color: var(--green); }
 .error { color: var(--red); }
 .ok { color: var(--green); }
 
