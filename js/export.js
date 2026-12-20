@@ -11,6 +11,9 @@ export function dpfCleaningSection(samples, t0, tEnd) {
     ended_at: isoLocal(e.end_t),
     start_minute_of_recording: Math.round((e.start_t - t0) / 6000) / 10,
     duration_min: Math.round(e.duration_s / 6) / 10,
+    pauses: e.pauses || 0,
+    paused_min: Math.round((e.paused_s || 0) / 6) / 10,
+    cleaning_min_without_pauses: Math.round((e.duration_s - (e.paused_s || 0)) / 6) / 10,
     distance_km: e.distance_km,
     avg_speed_kmh: e.avg_speed_kmh,
     max_egt_sensor2_c: e.max_egt2_c,
@@ -20,7 +23,8 @@ export function dpfCleaningSection(samples, t0, tEnd) {
   }));
   return {
     method: 'App estimate (not a value from the car): EGT sensor 2 >= 450 C and >= 100 C hotter than sensor 1 for 20 s, '
-      + 'or the car\'s PID 8B regen flag = 1, or DPF inlet >= 550 C. Ends after 60 s below looser limits.',
+      + 'or the car\'s PID 8B regen flag = 1, or DPF inlet >= 550 C. Ends after 60 s below looser limits. '
+      + 'A restart within 5 min counts as the same cleaning with a pause.',
     events_detected: events.length,
     events,
   };

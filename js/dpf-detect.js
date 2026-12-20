@@ -19,6 +19,12 @@
 
 export const START_HOLD_MS = 20_000;
 export const END_HOLD_MS = 60_000;
+// The Freestyle's ECU pauses a cleaning and restarts it (real drive 20 Dec 2026, driver S: cleaned
+// ~1 min, paused ~2 min at 60–74 km/h, restarted). A restart within this gap counts as the SAME
+// cleaning with a pause ('resumed'), not a new one.
+export const MERGE_GAP_MS = 5 * 60_000;
+// A Ford cleaning usually needs 10–20 min; one that stops sooner is reported as "probably paused".
+export const SHORT_CLEANING_S = 5 * 60;
 const STALE_MS = 15_000; // ignore a value older than this
 
 const SIGNALS = {
@@ -44,7 +50,8 @@ export class DpfRegenDetector {
 
   /**
    * Feed one sample row ({ t, ecu, mode, pid, name, value }).
-   * Returns 'started' or 'ended' when the state changes, otherwise null.
+   * Returns 'started', 'resumed' (restarted within MERGE_GAP_MS of the last one) or 'ended'
+   * when the state changes, otherwise null.
    */
   push(row) {
     if (row.mode !== '01' || typeof row.value !== 'number' || !Number.isFinite(row.value)) return null;
@@ -89,6 +96,20 @@ export class DpfRegenDetector {
       this._since ??= { t, odo: this.odoKm, why: new Set() };
       why.forEach((w) => this._since.why.add(w));
       if (t - this._since.t < START_HOLD_MS) return null;
+      const prev = this.events[this.events.length - 1];
+      if (prev && this._since.t - prev.end_t <= MERGE_GAP_MS) {
+        // same cleaning, after a pause
+        prev.pauses = (prev.pauses || 0) + 1;
+        prev.paused_s = (prev.paused_s || 0) + Math.round((this._since.t - prev.end_t) / 1000);
+        prev.end_t = null;
+        prev.duration_s = undefined;
+        prev._startOdo = prev._odo0;
+        this._since.why.forEach((w) => { if (!prev.detected_by.includes(w)) prev.detected_by.push(w); });
+        this.active = true;
+        this._since = null;
+        this._update(prev, t);
+        return 'resumed';
+      }
       this.active = true;
       this.events.push({ start_t: this._since.t, end_t: null, detected_by: [...this._since.why], max_egt2_c: null, max_dpf_inlet_c: null, distance_km: 0, still_active_at_end: false, _startOdo: this._since.odo });
       this._since = null;
@@ -122,6 +143,7 @@ export class DpfRegenDetector {
     this.active = false;
     ev.duration_s = Math.round((ev.end_t - ev.start_t) / 1000);
     ev.distance_km = Math.round(Math.max(0, endOdo - ev._startOdo) * 100) / 100;
+    Object.defineProperty(ev, '_odo0', { value: ev._startOdo, writable: true, configurable: true, enumerable: false }); // kept for a resume
     delete ev._startOdo;
     ev.avg_speed_kmh = ev.duration_s > 0 ? Math.round((ev.distance_km / (ev.duration_s / 3600)) * 10) / 10 : null;
   }

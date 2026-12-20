@@ -7,15 +7,16 @@ import { DemoTransport } from './demo-transport.js';
 import { runDiscovery, quickSupportScan, allSupportedPids, ecusByPid } from './discovery.js';
 import { Recorder } from './recorder.js';
 import { PidLengths } from './multi-pid.js';
-import { DpfRegenDetector } from './dpf-detect.js';
+import { DpfRegenDetector, SHORT_CLEANING_S } from './dpf-detect.js';
 import { Store, SampleWriter } from './storage.js';
 import { buildCsv, buildSummary, fileNames } from './export.js';
 import { shareFiles, downloadFiles } from './share.js';
 import { CARS, DEFAULT_CAR } from './cars.js';
 import { pidName, hex2 } from './pids.js';
 import { DriveCoach, MODES as COACH_MODES } from './coach.js';
+import { MotionTracker, startPhoneSensors, FakeMotionSource } from './motion.js';
 
-export const APP_VERSION = '1.5.0';
+export const APP_VERSION = '1.6.0';
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -37,13 +38,69 @@ const state = {
   prepared: null, // { sessionId, files } ready-to-share export
   dpf: null,      // DpfRegenDetector while recording
   coach: null,    // DriveCoach while recording the Freestyle
-  coachTimer: null,
+  coachTimer: null, // runs coach + motion every 250 ms while recording
   coachTipAt: 0,
+  motion: null,       // MotionTracker while recording with the motion switch on
+  motionSource: null, // phone sensors (or fake ones for the Demo car)
 };
+
+// ---------- Phone motion sensors (opt-in; any failure turns only this feature off) ----------
+const STATUS_TEXT = {
+  waiting: 'Waiting for sensor data…',
+  calibrating: 'Zeroing: needs the car stopped for 2 seconds.',
+  learning: 'Learning which way the car points: speed up or brake gently once.',
+  ready: 'Ready. Forward value is cross-checked with the car\'s own speed.',
+};
+const fmtG = (g) => (g == null ? '–' : `${g >= 0 ? '+' : ''}${g.toFixed(2)} g`);
+
+function stopMotion(reason) {
+  try { state.motionSource?.stop(); } catch { /* ignore */ }
+  state.motionSource = null;
+  if (reason) {
+    log.warn(`Phone motion sensors off: ${reason}. OBD recording continues normally.`);
+    $('motion').hidden = true;
+  }
+}
+
+function motionTick() {
+  const m = state.motion;
+  if (!m || !state.motionSource) return;
+  try {
+    const now = Date.now();
+    const s = m.tick(now);
+    if (s.status === 'no-sensor') { stopMotion('no motion sensor data on this device'); return; }
+    $('m-status').textContent = STATUS_TEXT[s.status] ?? '';
+    if (s.status !== 'ready') return;
+    $('m-fwd').textContent = fmtG(s.fwdG);
+    $('m-lat').textContent = s.latG == null ? '–' : `${Math.abs(s.latG).toFixed(2)} g ${s.latG >= 0 ? 'L' : 'R'}`;
+    $('m-yaw').textContent = `${Math.abs(s.yawDps).toFixed(0)}°/s`;
+    $('m-grade').textContent = `${s.gradePct >= 0 ? '+' : ''}${s.gradePct.toFixed(1)} %`;
+    $('m-peaks').textContent = `accel ${s.peaks.accel.toFixed(2)} · brake ${s.peaks.brake.toFixed(2)} · L ${s.peaks.left.toFixed(2)} · R ${s.peaks.right.toFixed(2)} g`;
+    // dot: braking moves it up, left turn moves it right (like the force you feel); outer ring = 0.5 g
+    const px = (g) => Math.max(-70, Math.min(70, g * 140));
+    const dot = $('gmeter-dot');
+    dot.style.transform = `translate(${px(s.latG)}px, ${px(s.fwdG)}px)`;
+    dot.classList.toggle('hot', Math.hypot(s.fwdG, s.latG) >= 0.3);
+    if (s.rows.length) state.writer?.add(s.rows);
+    for (const ev of s.events) {
+      log.info(`Motion: ${ev.kind.replace('_', ' ')}${ev.side ? ` (${ev.side})` : ''} ${ev.g} g, confirmed by OBD speed${ev.kind === 'hard_corner' ? ' and turn rate' : ''}`);
+      const tip = state.coach?.motionTip(ev, now);
+      if (tip) showTip(tip);
+    }
+  } catch (e) {
+    stopMotion(`error (${e.message})`);
+    state.motion = null;
+  }
+}
+
+function liveTick() {
+  motionTick();
+  coachTick();
+}
 
 // ---------- Driving coach (Freestyle only: gear ratios were measured on that car) ----------
 const COACH_NOTES = {
-  off: 'Coach is off. Choose Smooth or Fun; it works while recording.',
+  off: 'Coach is off. Choose Smooth or Fun before pressing Start (the mode is locked while recording).',
   smooth: 'Smooth: tips for fuel, DPF health and less engine strain. Tips are spoken so your eyes stay on the road.',
   fun: 'Fun: shift points for the strongest pull (torque 1750–3000 rpm, shift near 3600). Only on empty, safe roads and within speed limits. Waits until the coolant reaches 75 °C.',
 };
@@ -91,14 +148,17 @@ function coachTick() {
   $('coach-zone').textContent = s.mode === 'off' ? '' : (ZONE_TEXT[s.mode][s.zone] ?? '');
   const el = $('coach-tip');
   if (!el.hidden && Date.now() - state.coachTipAt > 10000) el.hidden = true; // old tips fade
-  if (s.tip) {
-    state.coachTipAt = Date.now();
-    el.hidden = false;
-    el.className = `coach-tip ${s.tip.level}`;
-    el.textContent = s.tip.text;
-    speak(s.tip.text);
-    log.info(`Coach: ${s.tip.text}`);
-  }
+  if (s.tip) showTip(s.tip);
+}
+
+function showTip(tip) {
+  const el = $('coach-tip');
+  state.coachTipAt = Date.now();
+  el.hidden = false;
+  el.className = `coach-tip ${tip.level}`;
+  el.textContent = tip.text;
+  speak(tip.text);
+  log.info(`Coach: ${tip.text}`);
 }
 
 // ---------- DPF cleaning banner ----------
@@ -109,8 +169,14 @@ function onDpfChange(change) {
   if (change === 'started') {
     log.warn('DPF cleaning detected (app estimate from exhaust temperatures). Keep driving so it can finish.');
     try { navigator.vibrate?.([300, 150, 300]); } catch { /* not supported */ }
+  } else if (change === 'resumed') {
+    log.warn(`DPF cleaning restarted after a pause (pause ${pauseMin(ev)} min). Keep driving so it can finish.`);
   } else if (change === 'ended') {
-    log.info(`DPF cleaning looks finished after ${Math.round(ev.duration_s / 60)} min (${ev.distance_km} km).`);
+    if (cleaningSeconds(ev) < SHORT_CLEANING_S) {
+      log.warn(`DPF cleaning stopped after only ${Math.round(cleaningSeconds(ev) / 60)} min: probably paused, a full one usually takes 10–20 min. Keep driving if you can.`);
+    } else {
+      log.info(`DPF cleaning looks finished after ${Math.round(cleaningSeconds(ev) / 60)} min (${ev.distance_km} km).`);
+    }
   }
   updateDpfBanner();
 }
@@ -126,11 +192,17 @@ function updateDpfBanner() {
     el.innerHTML = `<strong>DPF cleaning in progress · ${minSince(ev.start_t)} min · ${d.currentDistanceKm.toFixed(1)} km</strong>`
       + 'Keep driving steadily. Ford advises more than 60 km/h in 4th/5th gear (1500–2300 rpm). '
       + 'Switching the engine off now interrupts the cleaning.';
+  } else if (cleaningSeconds(ev) < SHORT_CLEANING_S) {
+    el.className = 'dpf-banner';
+    el.innerHTML = `<strong>DPF cleaning paused?</strong>It stopped after only ${Math.round(cleaningSeconds(ev) / 60)} min; a full one usually takes 10–20 min. `
+      + 'The car often restarts it: keep driving steadily if you can.';
   } else {
     el.className = 'dpf-banner done';
-    el.innerHTML = `<strong>DPF cleaning finished</strong>Lasted about ${Math.round(ev.duration_s / 60)} min over ${ev.distance_km} km.`;
+    el.innerHTML = `<strong>DPF cleaning finished</strong>Lasted about ${Math.round(cleaningSeconds(ev) / 60)} min over ${ev.distance_km} km${ev.pauses ? ` (with ${ev.pauses} pause${ev.pauses > 1 ? 's' : ''})` : ''}.`;
   }
 }
+const cleaningSeconds = (ev) => (ev.duration_s ?? 0) - (ev.paused_s ?? 0);
+const pauseMin = (ev) => Math.max(1, Math.round((ev.paused_s ?? 0) / 60));
 
 // ---------------------------------------------------------------- UI helpers
 function setPill(kind, text) {
@@ -150,6 +222,8 @@ function refreshButtons() {
   $('btn-stop').disabled = !recording;
   $('btn-delete').disabled = recording;
   $('car-select').disabled = recording || state.busy;
+  $('motion-on').disabled = recording;
+  $('coach-mode').disabled = recording; // no fiddling with the phone while driving: choose before Start
 }
 
 function setBusy(b) { state.busy = b; refreshButtons(); }
@@ -365,6 +439,28 @@ async function startRecording() {
     state.coach = car() === 'freestyle' ? new DriveCoach({ mode: coachMode() }) : null;
     $('coach-tip').hidden = true;
     refreshCoachPanel();
+    state.motion = null;
+    if ($('motion-on').checked) {
+      try {
+        const m = new MotionTracker();
+        const onSample = (smp) => m.pushSample(smp); // buffering only; processed on the 250 ms tick
+        const src = state.connection?.source === 'demo'
+          ? new FakeMotionSource({ getSpeedKmh: () => m._speed(Date.now()) }).start(onSample)
+          : startPhoneSensors(onSample);
+        if (src.ok) {
+          m.start(Date.now());
+          state.motion = m;
+          state.motionSource = src;
+          $('motion').hidden = false;
+          $('m-status').textContent = STATUS_TEXT.waiting;
+          log.info(`Phone motion sensors on${state.connection?.source === 'demo' ? ' (demo: simulated sensors)' : ''}`);
+        } else {
+          log.warn(`Phone motion sensors not available: ${src.reason}. OBD recording continues normally.`);
+        }
+      } catch (e) {
+        log.warn(`Phone motion sensors could not start: ${e.message}. OBD recording continues normally.`);
+      }
+    }
     state.recorder = new Recorder({
       elm: state.elm, supportedPids: pids, ecusByPid: ecusByPid(disc), sink: state.writer, log,
       lengths: new PidLengths().learnFromRows(snapshot || []),
@@ -374,6 +470,7 @@ async function startRecording() {
           const change = state.dpf.push(r);
           if (change) onDpfChange(change);
           state.coach?.push(r);
+          state.motion?.pushObd(r);
         }
       },
     });
@@ -383,7 +480,7 @@ async function startRecording() {
     await acquireWakeLock();
     setPill('rec', 'Recording');
     state.uiTimer = setInterval(updateRecordingUi, 1000);
-    if (state.coach) state.coachTimer = setInterval(coachTick, 250);
+    if (state.coach || state.motion) state.coachTimer = setInterval(liveTick, 250);
     state.metaTimer = setInterval(() => {
       state.store.updateSession(state.sessionId, { row_count: state.writer.written, last_sample_at: Date.now() }).catch(() => {});
     }, 10000);
@@ -402,6 +499,7 @@ async function stopRecording() {
   clearInterval(state.uiTimer);
   clearInterval(state.metaTimer);
   clearInterval(state.coachTimer);
+  stopMotion();
   await state.writer.close();
   const rs = state.recorder.stats;
   await state.store.updateSession(state.sessionId, {
@@ -411,9 +509,11 @@ async function stopRecording() {
       multi_pid: state.recorder.multiStatus, multi_pid_requests: rs.multiRequests, multi_pid_fallbacks: rs.multiFallbacks,
       fast_loops_per_s: rs.loopHz, last_full_sweep_s: rs.sweepSeconds,
       coach: state.coach ? state.coach.summary() : null,
+      motion: state.motion ? state.motion.summary() : null,
     },
   });
   state.coach = null;
+  state.motion = null;
   refreshCoachPanel();
   updateRecordingUi();
   if (state.dpf?.active) {
@@ -568,6 +668,11 @@ async function main() {
   $('coach-voice').addEventListener('change', () => localStorage.setItem('coachVoice', $('coach-voice').checked ? 'on' : 'off'));
   refreshCoachPanel();
 
+  // Motion switch: shown only where the browser has motion sensor support; OFF unless the user turned it on.
+  $('motion-toggle').hidden = !('DeviceMotionEvent' in window);
+  $('motion-on').checked = localStorage.getItem('motionOn') === 'on';
+  $('motion-on').addEventListener('change', () => localStorage.setItem('motionOn', $('motion-on').checked ? 'on' : 'off'));
+
   if (!BleTransport.isSupported()) {
     $('ble-warning').hidden = false;
     $('ble-warning').textContent = 'Web Bluetooth is not available in this browser. Use Chrome on Android and open the https:// link. (Demo car still works.)';
@@ -593,6 +698,13 @@ async function main() {
   }
   refreshButtons();
   log.info(`OBD Data Receiver v${APP_VERSION} ready`);
+
+  // Offline copy (sw.js): lets the app reopen without internet. Failure here never affects recording.
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('./sw.js')
+      .then(() => log.info('Offline copy ready: the app can reopen without internet'))
+      .catch((e) => log.warn(`Offline copy not available: ${e.message}`));
+  }
 }
 
 main();

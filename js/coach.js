@@ -68,12 +68,17 @@ const TIP_TEXT = {
   fun_cold: () => 'Engine still warming up. Fun tips start at 75 degrees coolant.',
   fun_shift_now: () => 'Shift now!',
   fun_drop: (g) => `Drop to ${g} — into the boost.`,
+  hard_corner: (side) => `Hard cornering to the ${side}. Slow down before the bend.`,
+  hard_accel: () => 'Hard acceleration. Press the pedal more gently.',
 };
 
 // How long a condition must hold before a tip, and the minimum gap before the same tip again.
 const HOLD_MS = { lugging: 2000, upshift: 3000, dpf_low_rpm: 5000, fun_drop: 1500, fun_shift_now: 300 };
 const REPEAT_MS = 20000;
-const REPEAT_OVERRIDE_MS = { fun_shift_now: 4000 }; // one call per gear change in a hard run
+const REPEAT_OVERRIDE_MS = {
+  fun_shift_now: 4000, // one call per gear change in a hard run
+  dpf_low_rpm: 90000,  // was 20 s: driver S heard it 9 times in 6 min on 20 Dec
+};
 const ANY_TIP_GAP_MS = 6000;
 const STALE_MS = 3000;
 
@@ -151,8 +156,9 @@ export class DriveCoach {
     // Safety tip in both modes.
     if (this._decelG(now) >= 0.35) tips.push(['hard_brake', null, 'warn']);
 
-    // A lower gear is only suggested if it lands below this rpm.
-    const downOk = (limit) => gear >= 2 && rpmInGear(speed, gear - 1, p) <= limit;
+    // A lower gear is only suggested if it lands below this rpm, and never 1st gear while
+    // moving (it once said "Drop to 1" on 20 Dec; 1st is for pulling away only).
+    const downOk = (limit) => gear >= 3 && rpmInGear(speed, gear - 1, p) <= limit;
 
     if (this.mode === 'smooth') {
       if (this._held('lugging', moving && downOk(3000) && rpm < 1300 && load >= 85, now)) tips.push(['lugging', gear - 1]);
@@ -172,6 +178,15 @@ export class DriveCoach {
     }
     for (const [id, arg, level] of tips) { const t = this._tip(id, now, arg, level); if (t) { out.tip = t; break; } }
     return out;
+  }
+
+  /** A cross-checked event from the phone motion sensors (motion.js). Same rate limits as other tips.
+   * Hard braking is NOT taken from here: the coach's own OBD rule already covers it (no double alerts). */
+  motionTip(ev, now) {
+    if (this.mode === 'off') return null;
+    if (ev.kind === 'hard_corner') return this._tip('hard_corner', now, ev.side, 'warn');
+    if (ev.kind === 'hard_accel' && this.mode === 'smooth') return this._tip('hard_accel', now, null, 'warn');
+    return null;
   }
 
   /** For the summary file. */
