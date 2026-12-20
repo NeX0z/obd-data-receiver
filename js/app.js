@@ -6,13 +6,14 @@ import { BleTransport } from './ble-transport.js';
 import { DemoTransport } from './demo-transport.js';
 import { runDiscovery, quickSupportScan, allSupportedPids, ecusByPid } from './discovery.js';
 import { Recorder } from './recorder.js';
+import { PidLengths } from './multi-pid.js';
 import { Store, SampleWriter } from './storage.js';
 import { buildCsv, buildSummary, fileNames } from './export.js';
 import { shareFiles, downloadFiles } from './share.js';
 import { CARS, DEFAULT_CAR } from './cars.js';
 import { pidName, hex2 } from './pids.js';
 
-export const APP_VERSION = '1.2.0';
+export const APP_VERSION = '1.3.0';
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -260,6 +261,7 @@ async function startRecording() {
     state.writer = new SampleWriter(state.store, state.sessionId, { log });
     state.recorder = new Recorder({
       elm: state.elm, supportedPids: pids, ecusByPid: ecusByPid(disc), sink: state.writer, log,
+      lengths: new PidLengths().learnFromRows(snapshot || []),
       onStatus: (s) => { $('record-status').textContent = s; },
     });
     state.recorder.start().catch((e) => log.error(`Recorder stopped: ${e.message}`));
@@ -286,7 +288,15 @@ async function stopRecording() {
   clearInterval(state.uiTimer);
   clearInterval(state.metaTimer);
   await state.writer.close();
-  await state.store.updateSession(state.sessionId, { ended_at: Date.now(), row_count: state.writer.written });
+  const rs = state.recorder.stats;
+  await state.store.updateSession(state.sessionId, {
+    ended_at: Date.now(), row_count: state.writer.written,
+    recording_settings: {
+      full_sweep_interval_s: 10, sweep_requests_per_loop: 3,
+      multi_pid: state.recorder.multiStatus, multi_pid_requests: rs.multiRequests, multi_pid_fallbacks: rs.multiFallbacks,
+      fast_loops_per_s: rs.loopHz, last_full_sweep_s: rs.sweepSeconds,
+    },
+  });
   updateRecordingUi();
   log.info(`Recording stopped. ${state.writer.written} rows saved.`);
   $('record-status').textContent = `Saved ${state.writer.written.toLocaleString()} rows. Go to step 4 to share.`;

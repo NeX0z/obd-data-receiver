@@ -8,7 +8,7 @@
 export const ALLOWED_OBD_MODES = Object.freeze(['01', '03', '07', '09', '0A']);
 
 const ALLOWED_OBD_PATTERNS = Object.freeze([
-  /^01[0-9A-F]{2}$/, // current data, one PID
+  /^01([0-9A-F]{2}){1,6}$/, // current data, 1 to 6 PIDs in one request (CAN allows up to 6)
   /^03$/,            // stored DTCs (read)
   /^07$/,            // pending DTCs (read)
   /^09[0-9A-F]{2}$/, // vehicle info, one PID

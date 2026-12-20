@@ -38,8 +38,13 @@ export class DemoTransport {
    * "0100" fails (UNABLE TO CONNECT during the protocol search, CAN ERROR afterwards), while
    * asking each module directly (ATSH7E0 / ATSH7E1) works.
    */
-  constructor({ log, now = () => Date.now(), latencyMs = [25, 70], random = Math.random, noDataRate = 0.01, fordQuirk = false } = {}) {
+  /**
+   * multiPid: answer requests for several mode 01 PIDs at once (e.g. "010C0D10") in one reply,
+   * like real CAN cars. false = an older car that only answers the FIRST PID of such a request.
+   */
+  constructor({ log, now = () => Date.now(), latencyMs = [25, 70], random = Math.random, noDataRate = 0.01, fordQuirk = false, multiPid = true } = {}) {
     this.fordQuirk = fordQuirk;
+    this.multiPid = multiPid;
     this.kind = 'demo';
     this.log = log;
     this.now = now;
@@ -122,7 +127,19 @@ export class DemoTransport {
     // Directly addressed (ATSH7E0 → only 7E8 answers, 7E1 → only 7E9); 7DF → everyone.
     const listening = (ecu) => this.target === '7DF' || ecu === '7E' + (parseInt(this.target[2], 16) + 8).toString(16).toUpperCase();
     const add = (ecu, payload) => { if (listening(ecu)) lines.push(...this._frames(ecu, payload)); };
-    if (mode === '01') {
+    if (mode === '01' && cmd.length > 4) {
+      // Several PIDs in one request: each ECU answers once with every PID it has, back to back.
+      let pids = cmd.slice(2).match(/../g).map((h) => parseInt(h, 16));
+      if (pids.length > 6) return '?';
+      if (!this.multiPid) pids = pids.slice(0, 1);
+      for (const [ecu, set] of [['7E8', ENGINE_PIDS], ['7E9', TCM_PIDS]]) {
+        const payload = [0x41];
+        for (const p of pids) {
+          if (p % 0x20 !== 0 && set.includes(p)) payload.push(p, ...this._pidData(p, ecu));
+        }
+        if (payload.length > 1) add(ecu, payload);
+      }
+    } else if (mode === '01') {
       for (const [ecu, set] of [['7E8', ENGINE_PIDS], ['7E9', TCM_PIDS]]) {
         const data = pid % 0x20 === 0 ? this._supportBitmap(set, pid) : (set.includes(pid) ? this._pidData(pid, ecu) : null);
         if (data) add(ecu, [0x41, pid, ...data]);

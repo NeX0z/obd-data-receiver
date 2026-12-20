@@ -145,7 +145,8 @@ export function parseObdLines(lines, { protocol = null, headers = true } = {}) {
 export function matchResponses(messages, cmd) {
   const c = normalizeCommand(cmd);
   const service = parseInt(c.slice(0, 2), 16);
-  const pid = c.length >= 4 ? parseInt(c.slice(2, 4), 16) : null;
+  // Only a single-PID request can be matched on its PID byte; multi-PID replies are split later.
+  const pid = c.length === 4 ? parseInt(c.slice(2, 4), 16) : null;
   const positive = [];
   const negative = [];
   for (const m of messages) {
