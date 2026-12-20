@@ -8,7 +8,7 @@ import { assertAllowed } from './safety.js';
 import { hex2 } from './pids.js';
 
 const ENGINE_PIDS = [0x01, 0x04, 0x05, 0x0B, 0x0C, 0x0D, 0x0F, 0x10, 0x11, 0x1C, 0x1F, 0x21, 0x23, 0x2C, 0x30,
-  0x31, 0x33, 0x42, 0x46, 0x49, 0x4D, 0x4E, 0x5C, 0x5E, 0x61, 0x62, 0x63, 0x70, 0x78, 0x7A, 0x7C, 0x7F, 0x83, 0xA6];
+  0x31, 0x33, 0x42, 0x46, 0x49, 0x4D, 0x4E, 0x5C, 0x5E, 0x61, 0x62, 0x63, 0x70, 0x78, 0x7A, 0x7C, 0x7F, 0x83, 0x8B, 0xA6];
 const TCM_PIDS = [0x01, 0x0D, 0x0F];
 const ENGINE_09 = [0x02, 0x04, 0x0A];
 
@@ -204,7 +204,7 @@ export class DemoTransport {
     const dpfDelta = soot * (0.4 + rpm / 3000) + noise(0.05);
     const fuel = 0.7 + load * rpm / 9000 + (regen ? 1.0 : 0) + noise(0.1);
     return {
-      s, speed, rpm, load, regen, coolant, boostKpa, egt1, dpfIn, dpfOut, dpfDelta, fuel,
+      s, speed, rpm, load, regen, soot, coolant, boostKpa, egt1, dpfIn, dpfOut, dpfDelta, fuel,
       maf: rpm / 1000 * (7 + load * 0.3) + noise(0.5),
       map: 99 + boostKpa + noise(1),
       rail: 30000 + load * 1200 + rpm * 10,
@@ -251,6 +251,7 @@ export class DemoTransport {
       case 0x7C: return [0x03, ...b16((st.dpfIn + 40) * 10), ...b16((st.dpfOut + 40) * 10), 0, 0, 0, 0];
       case 0x7F: return [0x03, ...b32(523400 + st.s), ...b32(98000 + (st.speed < 1 ? st.s : 0)), ...b32(0)];
       case 0x83: return [0x01, ...b16(st.nox), 0, 0];
+      case 0x8B: return [0x7F, st.regen ? 0x03 : 0x00, Math.round(clamp(st.soot / 2.6, 0, 1) * 255), ...b16(1205), ...b16(456)];
       case 0xA6: return b32((45678.9 + st.s * 0.02) * 10);
       default: return null;
     }

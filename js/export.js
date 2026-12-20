@@ -108,6 +108,7 @@ export function buildSummary({ session, samples, log = [], appVersion }) {
       protocol: conn.protocol ?? disc?.protocol ?? null,
       adapter: conn.adapter ?? null,
       ble: conn.ble ?? null,
+      asked_each_module_directly: disc?.direct_addressing ?? [],
     },
     supported_pids: supported,
     readiness: disc?.readiness ?? {},

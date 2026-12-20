@@ -8,7 +8,16 @@ const s16 = (d, i) => { const v = u16(d, i); return v >= 0x8000 ? v - 0x10000 : 
 const u32 = (d, i) => ((d[i] << 24) >>> 0) + (d[i + 1] << 16) + (d[i + 2] << 8) + d[i + 3];
 const pct = (x) => x / 2.55;
 const trim = (x) => x / 1.28 - 100;
-const tempC = (x) => x - 40;
+// "Not available" placeholders: ECUs fill unfitted sensors with all-ones (FF / FFFF / 7FFF)
+// or other out-of-range numbers (e.g. 76E4 = 3003 °C seen on a Ford Freestyle).
+// Those come back as NaN, which means "no value" — the raw hex is still saved.
+const tempC = (x) => (x === 0xFF ? NaN : x - 40);
+const temp2 = (d, i) => {
+  const raw = u16(d, i);
+  const v = raw / 10 - 40;
+  return raw >= 0x7FFF || v > 1300 ? NaN : v;
+};
+const na16 = (v) => (v === 0xFFFF ? NaN : v);
 
 export function round(v) {
   return typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 10000) / 10000 : v;
@@ -46,7 +55,7 @@ const multi = (name, fields) => ({ name, fields });
 
 const F = {
   t1: (label, bit, off) => ({ label, unit: '°C', bit, off, len: 1, fn: (d, o) => tempC(d[o]) }),
-  t2: (label, bit, off) => ({ label, unit: '°C', bit, off, len: 2, fn: (d, o) => u16(d, o) / 10 - 40 }),
+  t2: (label, bit, off) => ({ label, unit: '°C', bit, off, len: 2, fn: (d, o) => temp2(d, o) }),
   p1: (label, bit, off) => ({ label, unit: '%', bit, off, len: 1, fn: (d, o) => pct(d[o]) }),
 };
 
@@ -117,10 +126,10 @@ for (let i = 0; i < 8; i++) {
     { label: 'Current', unit: 'mA', off: 2, len: 2, fn: (d, o) => u16(d, o) / 256 - 128 },
   ]));
 }
-def(0x3C, simple('Catalyst temperature - Bank 1 Sensor 1', '°C', (d) => u16(d, 0) / 10 - 40, 2));
-def(0x3D, simple('Catalyst temperature - Bank 2 Sensor 1', '°C', (d) => u16(d, 0) / 10 - 40, 2));
-def(0x3E, simple('Catalyst temperature - Bank 1 Sensor 2', '°C', (d) => u16(d, 0) / 10 - 40, 2));
-def(0x3F, simple('Catalyst temperature - Bank 2 Sensor 2', '°C', (d) => u16(d, 0) / 10 - 40, 2));
+def(0x3C, simple('Catalyst temperature - Bank 1 Sensor 1', '°C', (d) => temp2(d, 0), 2));
+def(0x3D, simple('Catalyst temperature - Bank 2 Sensor 1', '°C', (d) => temp2(d, 0), 2));
+def(0x3E, simple('Catalyst temperature - Bank 1 Sensor 2', '°C', (d) => temp2(d, 0), 2));
+def(0x3F, simple('Catalyst temperature - Bank 2 Sensor 2', '°C', (d) => temp2(d, 0), 2));
 def(0x41, { name: 'Monitor status this drive cycle', custom: (d) => d.length < 4 ? [] : [
   { label: 'Raw status bytes', value: d.slice(0, 4).map(hex2).join(' '), unit: '' }] });
 def(0x42, simple('Control module voltage', 'V', (d) => u16(d, 0) / 1000, 2));
@@ -222,8 +231,8 @@ def(0x72, multi('Wastegate control', [
   F.p1('Commanded wastegate B', 2, 3), F.p1('Wastegate B position', 3, 4),
 ]));
 def(0x73, multi('Exhaust pressure', [
-  { label: 'Bank 1 Sensor 1', unit: 'kPa', bit: 0, off: 1, len: 2, fn: (d, o) => u16(d, o) * 0.01 },
-  { label: 'Bank 2 Sensor 1', unit: 'kPa', bit: 1, off: 3, len: 2, fn: (d, o) => u16(d, o) * 0.01 },
+  { label: 'Bank 1 Sensor 1', unit: 'kPa', bit: 0, off: 1, len: 2, fn: (d, o) => na16(u16(d, o)) * 0.01 },
+  { label: 'Bank 2 Sensor 1', unit: 'kPa', bit: 1, off: 3, len: 2, fn: (d, o) => na16(u16(d, o)) * 0.01 },
 ]));
 def(0x74, multi('Turbocharger RPM', [
   { label: 'Turbo A', unit: 'rpm', bit: 0, off: 1, len: 2, fn: (d, o) => u16(d, o) * 10 },
@@ -279,7 +288,22 @@ def(0x87, multi('Intake manifold absolute pressure (sensors)', [
 def(0x88, { name: 'SCR induce system' });
 def(0x89, { name: 'Run time for AECD #11-#15' });
 def(0x8A, { name: 'Run time for AECD #16-#20' });
-def(0x8B, { name: 'Diesel aftertreatment' });
+// SAE J1979-DA PID 8B. A = support bits (bit0..6 for the 7 items below), B = status bits,
+// C = normalized trigger for DPF regen, D-E = avg minutes between regens, F-G = avg km between regens.
+// Flags are 1/0 so a recording's max shows whether a regen happened.
+def(0x8B, { name: 'Diesel aftertreatment status', custom: (d) => {
+  if (d.length < 7) return [];
+  const has = (bit) => !!(d[0] & (1 << bit));
+  const out = [];
+  if (has(0)) out.push({ label: 'DPF regeneration active (1 = yes)', value: d[1] & 0x01 ? 1 : 0, unit: 'flag' });
+  if (has(1)) out.push({ label: 'DPF regeneration type (1 = active, 0 = passive)', value: d[1] & 0x02 ? 1 : 0, unit: 'flag' });
+  if (has(2)) out.push({ label: 'NOx adsorber (LNT) regeneration active (1 = yes)', value: d[1] & 0x04 ? 1 : 0, unit: 'flag' });
+  if (has(3)) out.push({ label: 'NOx adsorber desulfurization active (1 = yes)', value: d[1] & 0x08 ? 1 : 0, unit: 'flag' });
+  if (has(4) && d[2] !== 0xFF) out.push({ label: 'Normalized trigger for DPF regeneration', value: pct(d[2]), unit: '%' });
+  if (has(5) && u16(d, 3) !== 0xFFFF) out.push({ label: 'Average time between DPF regenerations', value: u16(d, 3), unit: 'min' });
+  if (has(6) && u16(d, 5) !== 0xFFFF) out.push({ label: 'Average distance between DPF regenerations', value: u16(d, 5), unit: 'km' });
+  return out;
+} });
 def(0x8C, { name: 'O2 sensor (wide range)' });
 def(0x8D, simple('Throttle position G', '%', (d) => pct(d[0])));
 def(0x8E, simple('Engine friction - percent torque', '%', (d) => d[0] - 125));
@@ -360,7 +384,9 @@ export function decodePid(mode, pid, data) {
     if (entry.custom) return { name: entry.name, values: entry.custom(data).map((v) => ({ ...v, value: round(v.value) })) };
     if (entry.fn) {
       if (data.length < entry.minBytes) return { name: entry.name, values: [] };
-      return { name: entry.name, values: [{ label: '', value: round(entry.fn(data)), unit: entry.unit }] };
+      const v = entry.fn(data);
+      if (typeof v === 'number' && !Number.isFinite(v)) return { name: entry.name, values: [] }; // "not available"
+      return { name: entry.name, values: [{ label: '', value: round(v), unit: entry.unit }] };
     }
     if (entry.fields) {
       const values = [];
@@ -390,4 +416,4 @@ export function decodeBitmap(bytes, base) {
 }
 
 /** The fast group recorded every loop (only those the car supports are used). */
-export const FAST_PIDS = Object.freeze([0x0D, 0x0C, 0x10, 0x0B, 0x05, 0x5E, 0x70, 0x7A, 0x7B, 0x7C, 0x78, 0x79, 0x04]);
+export const FAST_PIDS = Object.freeze([0x0D, 0x0C, 0x10, 0x0B, 0x05, 0x5E, 0x70, 0x7A, 0x7B, 0x7C, 0x78, 0x79, 0x8B, 0x04]);

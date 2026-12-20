@@ -12,7 +12,7 @@ import { shareFiles, downloadFiles } from './share.js';
 import { CARS, DEFAULT_CAR } from './cars.js';
 import { pidName, hex2 } from './pids.js';
 
-export const APP_VERSION = '1.1.0';
+export const APP_VERSION = '1.2.0';
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
