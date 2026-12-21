@@ -86,6 +86,30 @@ test('DTC decoding (CAN with count byte, legacy without)', () => {
   assert.deepEqual(decodeDtcMessage({ can: true, bytes: [0x43, 0x01, 0xC1, 0x00] }), ['U0100']);
   assert.deepEqual(decodeDtcMessage({ can: true, bytes: [0x43, 0x00] }), []);
 });
+test('Harrier gearbox module (7E9, 0101 = 00 04 00 00) is not labelled petrol', () => {
+  const r = decodeReadiness([0x00, 0x04, 0x00, 0x00]);
+  assert.match(r.engine_type, /Not an engine module/);
+  assert.equal(val(decodePid('01', '01', [0x00, 0x04, 0x00, 0x00]), 'Engine type'), 'Not an engine module');
+  // the Harrier engine (7E8) and AdBlue module (7EC) still read as diesel; a petrol engine still reads petrol
+  assert.match(decodeReadiness([0x00, 0x0E, 0xEB, 0x08]).engine_type, /diesel/);
+  assert.equal(val(decodePid('01', '01', [0x00, 0x0C, 0x02, 0x00]), 'Engine type'), 'Compression (diesel)');
+  assert.equal(val(decodePid('01', '01', [0x00, 0x07, 0x65, 0x00]), 'Engine type'), 'Spark (petrol)');
+});
+test('NOx sensor FFFF = no value, not 65535 ppm (real Harrier reply 41 83 33 FF FF FF FF)', () => {
+  const none = decodePid('01', '83', [0x33, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
+  assert.equal(val(none, 'Sensor 1'), undefined); assert.equal(val(none, 'Sensor 2'), undefined);
+  const one = decodePid('01', '83', [0x33, 0x02, 0x76, 0xFF, 0xFF, 0, 0, 0, 0]);
+  assert.equal(val(one, 'Sensor 1'), 630); assert.equal(val(one, 'Sensor 2'), undefined);
+});
+test('Tata Harrier profile: in the list, automatic, 6 estimated gears, file name prefix', async () => {
+  const { CARS } = await import('../js/cars.js');
+  const h = CARS.harrier;
+  assert.equal(h.label, 'Tata Harrier'); assert.equal(h.fuel, 'Diesel'); assert.equal(h.transmission, 'automatic');
+  assert.equal(h.gears.length, 6); assert.ok(h.gears.every((g, i) => g.gear === i + 1 && g.estimated));
+  assert.ok(h.gears.every((g, i) => i === 0 || g.kmhPer1000 > h.gears[i - 1].kmhPer1000));
+  assert.deepEqual(h.torqueBand, [1750, 2500]);
+  assert.match(fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8'), /<option value="harrier">Tata Harrier<\/option>/);
+});
 test('readiness 0101 decoded in plain English (diesel)', () => {
   const r = decodeReadiness([0x81, 0x0F, 0xEB, 0x42]);
   assert.equal(r.mil_on, true); assert.equal(r.dtc_count, 1); assert.match(r.engine_type, /diesel/);
@@ -777,6 +801,45 @@ test('motion: rows for the CSV and a smoothness score in the summary', () => {
   assert.ok(sum.sensor_rate_hz >= 45);
   const hard = motionDrive(commute).tr.summary().smoothness_score_0_100;
   assert.ok(hard < sum.smoothness_score_0_100);
+});
+
+test('motion: raw sensor log — 10 rows/s per sensor from the start, exact averages, calibration rows', () => {
+  const { tr, ticks } = motionDrive(commute);
+  const raw = ticks.flatMap((x) => x.raw);
+  const by = (pid) => raw.filter((r) => r.pid === pid);
+  // saved before the G-meter is ready (status 'waiting'/'learning' at the start)
+  assert.ok(by('RAW_A').some((r) => r.t < 3000), 'raw rows before zeroing');
+  // 30 s at 10 Hz ≈ 300 rows per sensor (the last unfinished 100 ms is still open)
+  for (const pid of ['RAW_A', 'RAW_G', 'RAW_R']) assert.ok(Math.abs(by(pid).length - 300) <= 1, `${pid}: ${by(pid).length}`);
+  assert.ok(raw.every((r) => r.ecu === 'PHONE' && r.mode === 'sensor' && typeof r.value === 'string'));
+  assert.ok(by('RAW_A').every((r) => /^-?\d+(\.\d+)?\|-?\d+(\.\d+)?\|-?\d+(\.\d+)?$/.test(r.value)));
+  // parked: acceleration including gravity averages to about 9.81 m/s²
+  const g0 = by('RAW_G').find((r) => r.t >= 1000).value.split('|').map(Number);
+  assert.ok(Math.abs(Math.hypot(...g0) - 9.81) < 0.2, `gravity ${Math.hypot(...g0)}`);
+  // calibration rows: zeroed while parked, forward learned on the pull-away
+  assert.ok(by('CAL_UP').length >= 1 && by('CAL_UP')[0].value.split('|').length === 9);
+  const fwd = by('CAL_FWD');
+  assert.equal(fwd.length, 1); assert.equal(fwd[0].value.split('|').length, 6);
+  const s = tr.summary();
+  assert.equal(s.raw_log.rows_per_sensor, by('RAW_A').length); assert.equal(s.forward_learned_times, 1);
+  // switched off: nothing extra is saved
+  const off = new MotionTracker({ rawEveryMs: 0 });
+  off.start(0); off.pushSample(fakeSample(0, {}, mountMatrix({ yawDeg: 0, pitchDeg: 0, rollDeg: 0 })));
+  assert.deepEqual(off.tick(500).raw, []); assert.equal(off.summary().raw_log, 'off');
+});
+
+test('motion: summary says "was ready" when forward is forgotten only at the last stop', () => {
+  // drive, then stop and tilt the phone 30° (someone picks it up): forward is forgotten
+  const tilt = (t, smp) => {
+    if (t < 30000) return smp;
+    const c = Math.cos(Math.PI / 6), s = Math.sin(Math.PI / 6);
+    const rot = (v) => [v[0], c * v[1] - s * v[2], s * v[1] + c * v[2]];
+    return { ...smp, acc: rot(smp.acc), accG: rot(smp.accG), rot: rot(smp.rot) };
+  };
+  const plan = (t) => (t < 26500 ? commute(t) : t < 28500 ? { fwd: -4 } : {}); // brake to a full stop
+  const { tr, ticks } = motionDrive(plan, { ms: 36000, extra: tilt });
+  assert.match(tr.summary().status, /^was ready during the drive/);
+  assert.ok(ticks.flatMap((x) => x.raw).some((r) => r.pid === 'CAL_FWD' && r.value === 'forgotten'));
 });
 
 test('motion: missing sensors switch only the motion feature off; nothing throws', () => {
