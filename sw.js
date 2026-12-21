@@ -4,7 +4,7 @@
 // Recordings are NOT stored here: they live in the browser's database and are never touched.
 // It only handles this app's own files; it sends nothing anywhere.
 
-const VERSION = '1.6.0'; // keep equal to APP_VERSION in js/app.js (a test checks this)
+const VERSION = '1.6.1'; // keep equal to APP_VERSION in js/app.js (a test checks this)
 const CACHE = `obd-receiver-v${VERSION}`;
 const FILES = [
   './', './index.html', './css/style.css', './manifest.webmanifest', './icon.svg',
