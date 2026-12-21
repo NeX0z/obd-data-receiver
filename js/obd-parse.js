@@ -1,7 +1,7 @@
 // obd-parse.js — turning raw ELM327 text into structured messages.
 // Pure functions (no Bluetooth, no DOM) so they can be unit-tested in Node.
 
-import { decodeDtcBytes, hex2 } from './pids.js';
+import { decodeDtcBytes, hex2, hasEngineMonitors } from './pids.js';
 import { normalizeCommand } from './safety.js';
 
 const ERROR_PATTERNS = [
@@ -214,7 +214,8 @@ export function decodeReadiness(d) {
   return {
     mil_on: mil,
     dtc_count: dtcCount,
-    engine_type: diesel ? 'Compression ignition (diesel)' : 'Spark ignition (petrol)',
+    engine_type: !hasEngineMonitors(B, C) ? 'Not an engine module (no engine monitors)'
+      : diesel ? 'Compression ignition (diesel)' : 'Spark ignition (petrol)',
     monitors,
     plain_english: `Check-engine light is ${mil ? 'ON' : 'OFF'}. ${dtcCount} confirmed fault code(s) reported. `
       + (notReady.length ? `Monitors not yet complete: ${notReady.join(', ')}.` : 'All supported monitors are complete.'),

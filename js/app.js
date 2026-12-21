@@ -16,7 +16,7 @@ import { pidName, hex2 } from './pids.js';
 import { DriveCoach, MODES as COACH_MODES } from './coach.js';
 import { MotionTracker, startPhoneSensors, FakeMotionSource } from './motion.js';
 
-export const APP_VERSION = '1.6.0';
+export const APP_VERSION = '1.6.1';
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -68,6 +68,7 @@ function motionTick() {
   try {
     const now = Date.now();
     const s = m.tick(now);
+    if (s.raw?.length) state.writer?.add(s.raw); // raw sensor log: saved even before the G-meter is ready
     if (s.status === 'no-sensor') { stopMotion('no motion sensor data on this device'); return; }
     $('m-status').textContent = STATUS_TEXT[s.status] ?? '';
     if (s.status !== 'ready') return;

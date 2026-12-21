@@ -39,7 +39,17 @@ export const MOTION = {
   hardAccelG: 0.35,
   hardCornerG: 0.30,
   noSensorMs: 3000,      // no sensor events this long after start: no sensors on this device
+  rawEveryMs: 100,       // raw sensor log: one averaged row per sensor every 100 ms (10 Hz); 0 = off
 };
+
+// Raw log rows (saved from the first sample, ready or not), so a drive can be re-analysed offline.
+// Values are "x|y|z" in PHONE axes, averaged over each 100 ms.
+const RAW_ROWS = [
+  ['RAW_A', 'Phone raw: acceleration without gravity x|y|z (phone axes)', 'm/s²', 'acc'],
+  ['RAW_G', 'Phone raw: acceleration including gravity x|y|z (phone axes)', 'm/s²', 'accG'],
+  ['RAW_R', 'Phone raw: rotation rate about x|y|z (phone axes)', 'deg/s', 'rot'],
+];
+const vec = (a) => a.map((x) => Math.round(x * 1000) / 1000).join('|');
 
 export class MotionTracker {
   constructor(opts = {}) {
@@ -58,6 +68,9 @@ export class MotionTracker {
     this.lpA = [0, 0, 0]; this.lpU = null; this.lpYaw = 0;
     this.samples = 0; this.firstSampleT = null; this.lastSampleT = null;
     this.held = {}; this.active = {};
+    this.rawBin = null;          // { bin, n, t, acc, accG, rot } being averaged
+    this.rawOut = [];            // raw + calibration rows waiting for the next tick
+    this.rawRows = 0;
     this.stats = {
       sumSq: 0, n: 0, maxAccel: 0, maxBrake: 0, maxLeft: 0, maxRight: 0, maxYaw: 0,
       hardAccel: 0, hardCorner: 0, obdBrakes: 0, obdBrakesConfirmed: 0, diffSum: 0, diffN: 0,
@@ -120,6 +133,7 @@ export class MotionTracker {
       this.lastSampleT = s.t;
       const dt = this.lastT == null ? 0.02 : clamp((s.t - this.lastT) / 1000, 0, 0.2);
       this.lastT = s.t;
+      this._rawAdd(s);
       if (stopped) {
         this.rest ??= { n: 0, g: [0, 0, 0], a: [0, 0, 0], w: [0, 0, 0] };
         this.rest.n++;
@@ -157,6 +171,8 @@ export class MotionTracker {
       if (up) {
         if (this.cal && Math.acos(clamp(dot(up, this.cal.up), -1, 1)) * DEG > o.moveAgainDeg) this._forgetForward();
         this.cal = { up, accBias: mul(this.rest.a, 1 / n), gyroBias: mul(this.rest.w, 1 / n) };
+        this._calRow(now, 'CAL_UP', 'Motion: zeroed while stopped; up|accel offset|gyro offset (phone axes)',
+          `${vec(up)}|${vec(this.cal.accBias)}|${vec(this.cal.gyroBias)}`, 'vectors');
         if (this.fwd) this._setForward(this.S);
         this.calibrations++;
         this.lpA = [0, 0, 0]; this.lpYaw = 0;
@@ -164,7 +180,8 @@ export class MotionTracker {
       this.rest = null;
     }
 
-    const out = { status: this._status(now), speed, events: [], rows: [] };
+    const out = { status: this._status(now), speed, events: [], rows: [], raw: this.rawOut };
+    this.rawOut = [];
     if (!this.cal) return out;
 
     // 2. Learn the forward direction from OBD dv/dt
@@ -246,18 +263,59 @@ export class MotionTracker {
     const up = this.cal.up;
     const f = unit(sub(S, mul(up, dot(S, up))));
     if (!f) return;
+    const first = !this.fwd;
     this.fwd = f;
+    this.fwdLearns = (this.fwdLearns || 0) + (first ? 1 : 0);
     this.left = unit(cross(up, f));
+    if (first) this._calRow(this.lastT ?? 0, 'CAL_FWD', 'Motion: forward direction learned; forward|left (phone axes)', `${vec(f)}|${vec(this.left)}`, 'vectors');
   }
 
-  _forgetForward() { this.S = [0, 0, 0]; this.W = 0; this.fwd = null; this.left = null; }
+  _forgetForward() {
+    if (this.fwd) this._calRow(this.lastT ?? 0, 'CAL_FWD', 'Motion: forward direction forgotten (phone moved in holder)', 'forgotten', '');
+    this.S = [0, 0, 0]; this.W = 0; this.fwd = null; this.left = null;
+  }
+
+  // ---------- raw log ----------
+  _rawAdd(s) {
+    const every = this.o.rawEveryMs;
+    if (!every) return;
+    const bin = Math.floor(s.t / every);
+    if (this.rawBin && this.rawBin.bin !== bin) this._rawFlush();
+    const b = (this.rawBin ??= { bin, n: 0, t: 0, acc: [0, 0, 0], accG: [0, 0, 0], rot: [0, 0, 0] });
+    b.n++; b.t += s.t;
+    b.acc = add(b.acc, s.acc); b.accG = add(b.accG, s.accG); b.rot = add(b.rot, s.rot);
+  }
+
+  _rawFlush() {
+    const b = this.rawBin;
+    this.rawBin = null;
+    if (!b || !b.n) return;
+    const t = Math.round(b.t / b.n);
+    for (const [pid, name, unitTxt, key] of RAW_ROWS) {
+      this.rawOut.push({ t, ecu: 'PHONE', mode: 'sensor', pid, name, value: vec(mul(b[key], 1 / b.n)), unit: unitTxt, raw: '' });
+    }
+    this.rawRows++;
+  }
+
+  _calRow(t, pid, name, value, unitTxt) {
+    if (!this.o.rawEveryMs) return;
+    this.rawOut.push({ t, ecu: 'PHONE', mode: 'sensor', pid, name, value, unit: unitTxt, raw: '' });
+  }
 
   summary() {
     const st = this.stats;
     const rms = st.n ? Math.sqrt(st.sumSq / st.n) : null;
     const span = this.lastSampleT != null ? (this.lastSampleT - this.firstSampleT) / 1000 : 0;
     return {
-      status: this.samples ? (this.fwd ? 'ready' : this.cal ? 'forward direction not learned (needs speeding up / braking)' : 'never stopped long enough to zero') : 'no sensor data',
+      status: !this.samples ? 'no sensor data' : this.fwd ? 'ready'
+        : this.fwdLearns ? 'was ready during the drive; forward direction forgotten at the end (phone moved at a stop)'
+          : this.cal ? 'forward direction not learned (needs speeding up / braking)' : 'never stopped long enough to zero',
+      forward_learned_times: this.fwdLearns || 0,
+      raw_log: this.o.rawEveryMs ? {
+        rows_per_sensor: this.rawRows,
+        every_ms: this.o.rawEveryMs,
+        pids: 'RAW_A = acceleration without gravity, RAW_G = with gravity (m/s²), RAW_R = rotation rate about x|y|z (deg/s); value "x|y|z" in phone axes (x right, y up the screen, z out of the screen), averaged over each interval. CAL_UP = zeroing (up|accel offset|gyro offset), CAL_FWD = forward|left learned, or "forgotten".',
+      } : 'off',
       sensor_samples: this.samples,
       sensor_rate_hz: span > 0 ? Math.round(this.samples / span) : null,
       zeroings: this.calibrations,

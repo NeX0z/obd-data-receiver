@@ -19,6 +19,13 @@ const temp2 = (d, i) => {
 };
 const na16 = (v) => (v === 0xFFFF ? NaN : v);
 
+// PID 01 byte B bit 3 says diesel/petrol, but only an ENGINE module fills it in. A module with no
+// engine monitors at all (no misfire/fuel bits in B, nothing in C) — e.g. the Tata Harrier's
+// automatic gearbox at 7E9 — leaves it 0, which would wrongly read as "petrol".
+export const hasEngineMonitors = (B, C) => (B & 0x03) !== 0 || C !== 0;
+const engineTypeShort = (B, C) => (!hasEngineMonitors(B, C) ? 'Not an engine module'
+  : B & 0x08 ? 'Compression (diesel)' : 'Spark (petrol)');
+
 export function round(v) {
   return typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 10000) / 10000 : v;
 }
@@ -69,7 +76,7 @@ for (const base of [0x00, 0x20, 0x40, 0x60, 0x80, 0xA0, 0xC0, 0xE0]) {
 def(0x01, { name: 'Monitor status since DTCs cleared', custom: (d) => d.length < 4 ? [] : [
   { label: 'MIL (check engine light)', value: d[0] & 0x80 ? 'ON' : 'OFF', unit: '' },
   { label: 'DTC count', value: d[0] & 0x7F, unit: 'count' },
-  { label: 'Engine type', value: d[1] & 0x08 ? 'Compression (diesel)' : 'Spark (petrol)', unit: '' },
+  { label: 'Engine type', value: engineTypeShort(d[1], d[2]), unit: '' },
 ] });
 def(0x02, { name: 'DTC that caused freeze frame', custom: (d) => d.length < 2 ? [] : [
   { label: '', value: (d[0] | d[1]) ? decodeDtcBytes(d[0], d[1]) : 'None', unit: '' }] });
@@ -270,8 +277,9 @@ def(0x7F, multi('Engine run time', [
 def(0x81, { name: 'Engine run time for AECD #1-#5' });
 def(0x82, { name: 'Engine run time for AECD #6-#10' });
 def(0x83, multi('NOx sensor', [
-  { label: 'Sensor 1', unit: 'ppm', bit: 0, off: 1, len: 2, fn: (d, o) => u16(d, o) },
-  { label: 'Sensor 2', unit: 'ppm', bit: 1, off: 3, len: 2, fn: (d, o) => u16(d, o) },
+  // FFFF = "no value yet" (sensor still heating up; seen on the Tata Harrier), not 65535 ppm
+  { label: 'Sensor 1', unit: 'ppm', bit: 0, off: 1, len: 2, fn: (d, o) => na16(u16(d, o)) },
+  { label: 'Sensor 2', unit: 'ppm', bit: 1, off: 3, len: 2, fn: (d, o) => na16(u16(d, o)) },
 ]));
 def(0x84, simple('Manifold surface temperature', '°C', (d) => tempC(d[0])));
 def(0x85, multi('NOx reagent (AdBlue/DEF) system', [
